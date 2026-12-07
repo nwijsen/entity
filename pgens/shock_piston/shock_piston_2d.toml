@@ -1,0 +1,93 @@
+# 2D piston-driven shock (LUMI-sized). Same physics as shock_piston.toml:
+#
+#   m_i/m_e = 25, beta_i = beta_e = 1 (T_i = T_e), M_A = v_piston / v_A,i = 4.5,
+#   omega_pe / Omega_ce = 10, theta_Bn = 90 deg, 10 cells per d_e.
+#
+# Generated with: python params.py --dim 2 --Lx 140 --Ly 10 --tmax 15 --ppc0 64
+#   box 140 x 10 d_i, runtime 15 / Omega_ci, ~1.2e5 steps, ~2.2e8 particles.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "shock_piston_2d"
+  engine  = "srpic"
+  runtime = 3750.0          # [1/omega_pe] = 15 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: each rank holds the full (periodic) y extent
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [7000, 500]
+  extent     = [[0.0, 700.0], [-25.0, 25.0]]  # [d_e] = 140 x 10 d_i
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 4
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2)
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 1e8          # per MPI rank: set to ~2 x (particles per rank)
+
+  [[particles.species]]
+    label    = "i+"
+    mass     = 25.0
+    charge   = 1.0
+    maxnpart = 1e8
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 90.0
+  # Bphi = 0: B along z, out of the simulation plane (directly comparable to 1D)
+  # Bphi = 90: B along y, in the simulation plane (allows waves along B in-plane)
+  Bphi              = 0.0
+
+[output]
+  format        = "BPFile"
+  interval_time = 125.0      # 0.5 / Omega_ci
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [2, 2]
+
+  [output.particles]
+    enable = true
+    stride = 1000
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [70, 1, 1]
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 500.0
+  keep          = 2

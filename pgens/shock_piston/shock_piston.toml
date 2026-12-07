@@ -79,7 +79,7 @@
 
   [output.spectra]
     enable   = true
-    e_min    = 1e-4
+    e_min    = 1e-6
     e_max    = 1e1
     log_bins = true
     num_spatial_bins = [50, 1, 1]

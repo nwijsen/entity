@@ -34,6 +34,20 @@ The test used 300 `d_e`, `ppc0 = 64` and ran to `t = 1375/omega_pe` (5.5/`Omega_
 - The front shows the overshoot and reformation expected of a supercritical
   shock.
 
+## First 2D test (local, MPI, same physics)
+
+The test used 120 x 10 `d_e`, `ppc0 = 16`, 4 MPI ranks split along x (rank
+edges at x = 30, 60, 90), and ran to `t = 650/omega_pe` (2.6/`Omega_ci`).
+
+- The piston crosses the rank edge at x = 30 with no particles leaking behind
+  it, and the total particle number stays exactly conserved.
+- The shock trajectory matches the 1D run to within ~0.5 `d_e` (at t = 500,
+  `x_sh` = 67.6 in 2D vs 67.3 in 1D). The speed is `1.46 v_piston`, from a short
+  3-snapshot fit.
+- The compression is about 3 and the downstream `V_x,i` equals `v_piston`.
+- The ion phase space shows the reflected-ion foot. With `Bphi = 0` and
+  `L_y = 2 d_i`, no transverse rippling develops (spread of the front < 0.4 `d_e`).
+
 ## Units and conventions
 
 - Length is in `d_e` and time in `1/omega_pe`, with `c = 1`.
@@ -67,6 +81,16 @@ The input keeps every dimensionless shock parameter (`m_i/m_e`, `beta_i`,
 `v_piston = 0.09 c`). Lengths in `d_e`/`d_i` and times in `1/Omega_ci` do not
 change.
 
+## Inputs
+
+| File                   | Setup                                                  |
+| ---------------------- | ------------------------------------------------------ |
+| `shock_piston.toml`    | 1D, 200 `d_i`, 20/`Omega_ci`, about 1e5 steps          |
+| `shock_piston_2d.toml` | 2D, 140 x 10 `d_i`, 15/`Omega_ci`, about 2e8 particles, MPI split along x |
+
+In 2D, `Bphi = 0` puts B along z, out of the simulation plane, which compares
+directly with 1D. `Bphi = 90` puts B in the plane, along y.
+
 ## Build and run
 
 ```bash
@@ -74,6 +98,45 @@ cmake -B build -D pgen=shock_piston -D output=ON [-D mpi=ON -D Kokkos_ENABLE_HIP
 cmake --build build -j
 cd runs/<name> && /path/to/build/src/entity.xc -input shock_piston.toml
 ```
+
+## Plotting: `shock_piston.py`
+
+The script reads the output with the `adios2` python module (`pip install adios2`).
+If that module is missing, it uses the `bpls` tool from any ADIOS2 build: on
+`PATH`, through `--bpls`, or from `build*/` in this repository. Its only other
+dependencies are numpy and matplotlib.
+
+```bash
+S=pgens/shock_piston/shock_piston.py; R=runs/test2d/shock_piston_2d
+python $S $R info                                   # parameters, M_A, snapshots, variables
+python $S $R snap -t 500 -q N_2 Bz Ey T_2           # 2D maps at t = 500 (add --yavg for lines)
+python $S $R snap -t all --save frames/snap.png     # one frame per output (for a movie)
+python $S $R profiles -q N_2 Bz T_1 A_2 --smooth 10 # y-averaged profiles at several times
+python $S $R xt -q N_2 Bz Ey --track --units ion    # x-t diagrams with the shock track
+python $S $R shock                                  # x_shock(t), v_shock, r, M_A (table + plot)
+python $S $R phase -t 500 -s 2 1 -p x ux            # phase space (x y ux uy uz E)
+python $S $R spectra --xrange 60 90 -t 250 500 700  # E dN/dE in an x-window
+```
+
+- `--units ion` puts x in `d_i`, t in `1/Omega_ci`, velocities in `v_A` and
+  temperatures in units of their initial value.
+- `--save FILE` writes the figure instead of showing it. Without a display (for
+  example on LUMI), the figure is saved to `<command>.png` automatically.
+- Quantities: `N_s`, `N`, `B[xyz]`, `B` (=|B|), `E[xyz]`, `J[xyz]`, `V[xyz]_s`,
+  `T_s`, `T[xx|yy|zz]_s`, `Tpar_s`, `Tperp_s`, `A_s` (=Tperp/Tpar), or any raw
+  output variable such as `fT12_2`.
+- Temperatures are computed as `(T^ii - m n V_i^2) / n` from the output moments.
+  A Maxwellian with `N` particles per cell reads `(N-1)/N` of its true
+  temperature, about 3% low at 32 particles per cell.
+
+## Known boundary effect at `x_max`
+
+Inside the `MATCH` layer, damping the fields also takes energy out of the
+plasma at rest there. In the 1D test, electrons in the last ~25 `d_e` cool from
+`T_e = 0.005` to about `0.003`, and the density shows a ~20% bump. This stays far
+upstream of the shock. Keep the shock at least a few tens of `d_e` away from
+the layer, or switch `x_max` to `CONDUCTOR`, which has no damping but reflects
+any waves that run ahead of the shock.
 
 On macOS, also pass `-D CMAKE_DISABLE_FIND_PACKAGE_Kokkos=ON
 -D CMAKE_DISABLE_FIND_PACKAGE_adios2=ON` when the libraries are not installed.

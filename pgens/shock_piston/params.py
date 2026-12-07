@@ -43,6 +43,9 @@ def main():
     p.add_argument("--Ly", type=float, default=10.0, help="transverse size for 2D/3D [d_i]")
     p.add_argument("--tmax", type=float, default=20.0, help="runtime [1/Omega_ci]")
     p.add_argument("--ppc0", type=float, default=128.0, help="particles per cell, both species")
+    p.add_argument("--r", type=float, default=2.5,
+                   help="compression ratio assumed for the shock-speed estimate "
+                        "(1D test at M_A=4.5, theta=90: r ~ 2.9)")
     a = p.parse_args()
 
     # --- plasma scales (units: d_e = 1, omega_pe = 1, c = 1) ---------------
@@ -70,8 +73,8 @@ def main():
     ny = round(Ly / dx)
     tmax = a.tmax / Wci
     nsteps = tmax / dt
-    # Rankine-Hugoniot is not solved here: r = 4 (strong shock) bounds v_shock
-    v_shock_max = v_piston * 4.0 / 3.0
+    # shock speed from mass conservation: v_shock = v_piston * r / (r - 1)
+    v_shock = v_piston * a.r / (a.r - 1.0)
 
     print("# ---- physical parameters ----")
     print(f"# v_A,i / c       = {vAi:.4g}")
@@ -89,9 +92,9 @@ def main():
         print("#   WARNING: v_piston > 0.3 c, shock becomes mildly relativistic")
     print(f"# dt              = {dt:.4g} / omega_pe")
     print(f"# steps           = {nsteps:.4g}")
-    print(f"# shock position at tmax < {v_shock_max * tmax:.4g} d_e "
+    print(f"# shock position at tmax ~ {v_shock * tmax:.4g} d_e for r = {a.r} "
           f"(box: {Lx:.4g} d_e)")
-    if v_shock_max * tmax > 0.9 * Lx:
+    if v_shock * tmax > 0.9 * Lx:
         print("#   WARNING: shock may reach the x_max boundary, enlarge --Lx")
     ncells = nx * (ny if a.dim >= 2 else 1) * (ny if a.dim == 3 else 1)
     print(f"# particles       = {a.ppc0 * ncells:.4g} total")
