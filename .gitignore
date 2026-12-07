@@ -69,3 +69,6 @@ tidy/
 # devenv
 .devenv*
 devenv.local.nix
+
+# Simulation runs / output
+runs/
