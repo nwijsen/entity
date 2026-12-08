@@ -65,6 +65,7 @@
   # Bphi = 0: B along z, out of the simulation plane (directly comparable to 1D)
   # Bphi = 90: B along y, in the simulation plane (allows waves along B in-plane)
   Bphi              = 0.0
+  moving_window     = false  # true: box follows the piston (see *_window.toml)
 
 [output]
   format        = "BPFile"

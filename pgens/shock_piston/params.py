@@ -19,6 +19,11 @@ entity conventions this relies on:
 Example (defaults reproduce shock_piston.toml):
   python params.py
   python params.py --mime 100 --wpe-wce 8 --MA 6 --theta 75 --dim 2 --Ly 20
+  python params.py --window                # box that moves with the piston
+
+With --window the box only has to hold the downstream, which grows as
+(v_shock - v_piston) t = v_piston t / (r - 1), plus an upstream buffer (--buffer)
+in front of the shock; --Lx then defaults to that length.
 """
 
 import argparse
@@ -39,10 +44,16 @@ def main():
     p.add_argument("--cells-per-de", type=float, default=10.0, help="resolution")
     p.add_argument("--cfl", type=float, default=0.45)
     p.add_argument("--dim", type=int, default=1, choices=[1, 2, 3])
-    p.add_argument("--Lx", type=float, default=200.0, help="box length [d_i]")
+    p.add_argument("--Lx", type=float, default=None,
+                   help="box length [d_i] (default: 200, or downstream + buffer with --window)")
     p.add_argument("--Ly", type=float, default=10.0, help="transverse size for 2D/3D [d_i]")
     p.add_argument("--tmax", type=float, default=20.0, help="runtime [1/Omega_ci]")
     p.add_argument("--ppc0", type=float, default=128.0, help="particles per cell, both species")
+    p.add_argument("--window", action="store_true",
+                   help="moving window that follows the piston (setup.moving_window)")
+    p.add_argument("--buffer", type=float, default=20.0,
+                   help="--window: upstream length kept ahead of the shock, incl. the "
+                        "MATCH layer [d_i]")
     p.add_argument("--r", type=float, default=2.5,
                    help="compression ratio assumed for the shock-speed estimate "
                         "(1D test at M_A=4.5, theta=90: r ~ 2.9)")
@@ -67,14 +78,17 @@ def main():
     # --- grid --------------------------------------------------------------
     dx = de / a.cells_per_de
     dt = a.cfl * dx / math.sqrt(a.dim)
-    Lx = a.Lx * di
-    Ly = a.Ly * di
-    nx = round(Lx / dx)
-    ny = round(Ly / dx)
     tmax = a.tmax / Wci
     nsteps = tmax / dt
     # shock speed from mass conservation: v_shock = v_piston * r / (r - 1)
     v_shock = v_piston * a.r / (a.r - 1.0)
+    L_down = (v_shock - v_piston) * tmax  # downstream length at tmax [d_e]
+    if a.Lx is None:
+        a.Lx = math.ceil(L_down / di + a.buffer) if a.window else 200.0
+    Lx = a.Lx * di
+    Ly = a.Ly * di
+    nx = round(Lx / dx)
+    ny = round(Ly / dx)
 
     print("# ---- physical parameters ----")
     print(f"# v_A,i / c       = {vAi:.4g}")
@@ -92,12 +106,22 @@ def main():
         print("#   WARNING: v_piston > 0.3 c, shock becomes mildly relativistic")
     print(f"# dt              = {dt:.4g} / omega_pe")
     print(f"# steps           = {nsteps:.4g}")
-    print(f"# shock position at tmax ~ {v_shock * tmax:.4g} d_e for r = {a.r} "
-          f"(box: {Lx:.4g} d_e)")
-    if v_shock * tmax > 0.9 * Lx:
-        print("#   WARNING: shock may reach the x_max boundary, enlarge --Lx")
-    ncells = nx * (ny if a.dim >= 2 else 1) * (ny if a.dim == 3 else 1)
-    print(f"# particles       = {a.ppc0 * ncells:.4g} total")
+    ncells_t = (ny if a.dim >= 2 else 1) * (ny if a.dim == 3 else 1)  # transverse
+    if a.window:
+        print(f"# moving window: downstream at tmax ~ {L_down:.4g} d_e = {L_down / di:.3g} d_i "
+              f"for r = {a.r}; box {Lx:.4g} d_e = {a.Lx:.4g} d_i")
+        print(f"#   upstream ahead of the shock at tmax ~ {(Lx - L_down) / di:.3g} d_i")
+        if Lx - L_down < 0.5 * a.buffer * di:
+            print("#   WARNING: the shock gets close to x_max, enlarge --Lx or --buffer")
+        n_end = a.ppc0 * ncells_t * ((nx - L_down / dx) + a.r * L_down / dx)
+        print(f"# particles       = {a.ppc0 * nx * ncells_t:.4g} at t = 0, "
+              f"~{n_end:.4g} at tmax (downstream compressed by r)")
+    else:
+        print(f"# shock position at tmax ~ {v_shock * tmax:.4g} d_e for r = {a.r} "
+              f"(box: {Lx:.4g} d_e)")
+        if v_shock * tmax > 0.9 * Lx:
+            print("#   WARNING: shock may reach the x_max boundary, enlarge --Lx")
+        print(f"# particles       = {a.ppc0 * nx * ncells_t:.4g} total")
     print()
 
     print("[simulation]")
@@ -127,6 +151,8 @@ def main():
     print(f"  temperature_ratio = {a.TiTe}")
     print("  Bmag              = 1.0")
     print(f"  Btheta            = {a.theta}")
+    if a.window:
+        print("  moving_window     = true")
 
 
 if __name__ == "__main__":

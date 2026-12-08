@@ -8,6 +8,10 @@ about `v_piston * r / (r - 1)`, where `r` is the compression ratio.
 This is the same shock as the reflecting-wall setup with inflow `v_in`, seen
 from the upstream rest frame. Set `v_piston = v_in` (non-relativistic boost).
 
+With `moving_window = true` the box follows the piston: the empty region
+behind the piston is dropped and fresh upstream plasma enters at `x_max` (see
+[Moving window](#moving-window)).
+
 | Boundary | Fields                          | Particles |
 | -------- | ------------------------------- | --------- |
 | `x_min`  | `CONDUCTOR`                     | `REFLECT` (the piston starts here) |
@@ -48,6 +52,73 @@ edges at x = 30, 60, 90), and ran to `t = 650/omega_pe` (2.6/`Omega_ci`).
 - The ion phase space shows the reflected-ion foot. With `Bphi = 0` and
   `L_y = 2 d_i`, no transverse rippling develops (spread of the front < 0.4 `d_e`).
 
+## Moving window
+
+With `setup.moving_window = true`, the box moves with the piston.
+
+- Every time the piston has advanced `N_GHOSTS` (= 2) cells, `arch::MoveWindow`
+  shifts fields and particles back by 2 cells. The piston therefore always stays
+  within 2 cells of `x_min`.
+- The empty cells behind the piston drop out, and a 2-cell slab of fresh
+  upstream plasma (at rest, `B0`, `E = 0`) enters at `x_max`.
+- The box only has to hold the downstream, which grows as
+  `(v_shock - v_piston) t = v_piston t / (r - 1)`, plus an upstream buffer.
+  Without the window it has to hold the whole distance the shock travels,
+  `v_shock t`, which is 3 times longer for `r = 3`.
+- `python params.py --window` sizes the box. `shock_piston_window.toml` (1D,
+  80 `d_i`) and `shock_piston_2d_window.toml` (2D, 60 x 10 `d_i`) use it.
+
+The window does not discard shocked plasma. The piston drives the shock, so
+the whole downstream between the piston and the shock stays in the box.
+Dropping downstream plasma would need an open downstream boundary that keeps
+the downstream pressure up; without one, a rarefaction would run into the
+shock.
+
+### Details
+
+- **MATCH layer at `x_max`.** In the window frame the upstream flows through
+  the box at `-v_piston`, so every upstream parcel crosses the whole MATCH
+  layer on its way to the shock. The field damping in that layer cools the
+  electrons (by ~13% for `ds = 20 d_e` in the 1D test). To prevent this, the
+  plasma within `setup.refresh_width` of `x_max` (default: the MATCH width)
+  gets new momenta from the upstream Maxwellian at every shift. Positions and
+  the particle number are unchanged. Set `refresh_width = 0` to turn this off.
+  For `theta_Bn = 90`, `CONDUCTOR` at `x_max` also works and needs no refresh,
+  but it reflects waves that run ahead of the shock.
+- **MPI.** The shift equals the ghost-zone width, so ranks can be split along
+  x (`decomposition = [-1, 1]`). The piston always sits in the first rank, and
+  the compressed downstream (3-5 `n0`) piles up in the first ranks. Size
+  `maxnpart` for that.
+- **Restarts.** The window position is a function of time only, and
+  checkpoints store the shifted box, so `-continue` works.
+- **Output.** `X1`, `pX1_s` and the spectra bins are lab-frame (upstream rest
+  frame) coordinates, and every snapshot has its own x grid. The plotting
+  script handles this; `--frame piston` measures x from the piston instead.
+- **Single precision.** The box edges accumulate round-off as the box moves
+  (~1e-3 `d_e` after 600 shifts). The piston is placed from exact cell counts,
+  so it is not affected.
+
+### Test (1D, local, same physics as the 1D test above)
+
+The window run used a 150 `d_e` box; the fixed-box run used 300 `d_e`. Both had
+`ppc0 = 64` and ran to `t = 1375/omega_pe`.
+
+| | fixed box | window, no refresh | window + refresh | window, `CONDUCTOR` at `x_max` |
+| --- | --- | --- | --- | --- |
+| `x_shock` at t = 500 / 1000 / 1375 | 67.3 / 137.5 / 188.1 | 67.4 / 137.2 / 187.6 | 67.5 / 137.0 / 187.7 | 67.4 / 137.2 / 187.5 |
+| upstream `n_i/n0` (time average) | 1.00 | 1.00 | 1.000 +- 0.002 | 1.000 +- 0.002 |
+| upstream `T_e` reaching the shock | 0.0048 | **0.0042** | 0.0048 | 0.0048 |
+| particle number | exact | exact | exact | exact |
+
+- `T_e = 0.0048` is 0.005 read with the `(N-1)/N` bias of the moments.
+- A restart from the `t = 750` checkpoint reproduces the window position
+  exactly and the shock position to within 0.1 `d_e`.
+- 2D on 4 MPI ranks (60 x 10 `d_e` window vs 120 x 10 `d_e` fixed box,
+  `ppc0 = 16`, to `t = 450`): the shock position agrees with the fixed box to
+  within 0.2 `d_e` at every snapshot. At `t = 450`, `n_d/n_u = 2.98` (fixed box
+  2.98) and `B_t,d/B_t0 = 2.94` (2.94).
+- Particles are conserved to ~1e-5 while they cross the rank boundaries.
+
 ## Units and conventions
 
 - Length is in `d_e` and time in `1/omega_pe`, with `c = 1`.
@@ -65,6 +136,7 @@ resolution:
 python params.py                          # reproduces shock_piston.toml
 python params.py --wpe-wce 1000           # the "realistic" set: v_A = 2e-4 c, v_in = 9e-4 c
 python params.py --dim 2 --Ly 20 --theta 75 --mime 100
+python params.py --window                 # moving window: box = downstream + --buffer
 ```
 
 ## Why the default `omega_pe/Omega_ce` is 10, not 1000
@@ -86,7 +158,9 @@ change.
 | File                   | Setup                                                  |
 | ---------------------- | ------------------------------------------------------ |
 | `shock_piston.toml`    | 1D, 200 `d_i`, 20/`Omega_ci`, about 1e5 steps          |
+| `shock_piston_window.toml` | 1D, moving window, 80 `d_i`, 20/`Omega_ci`          |
 | `shock_piston_2d.toml` | 2D, 140 x 10 `d_i`, 15/`Omega_ci`, about 2e8 particles, MPI split along x |
+| `shock_piston_2d_window.toml` | 2D, moving window, 60 x 10 `d_i`, 15/`Omega_ci`, 1e8 particles growing to 2e8 |
 
 In 2D, `Bphi = 0` puts B along z, out of the simulation plane, which compares
 directly with 1D. `Bphi = 90` puts B in the plane, along y.
@@ -113,6 +187,7 @@ python $S $R snap -t 500 -q N_2 Bz Ey T_2           # 2D maps at t = 500 (add --
 python $S $R snap -t all --save frames/snap.png     # one frame per output (for a movie)
 python $S $R profiles -q N_2 Bz T_1 A_2 --smooth 10 # y-averaged profiles at several times
 python $S $R xt -q N_2 Bz Ey --track --units ion    # x-t diagrams with the shock track
+python $S $R xt -q N_2 Bz --frame piston            # x measured from the piston
 python $S $R shock                                  # x_shock(t), v_shock, r, M_A (table + plot)
 python $S $R phase -t 500 -s 2 1 -p x ux            # phase space (x y ux uy uz E)
 python $S $R spectra --xrange 60 90 -t 250 500 700  # E dN/dE in an x-window
@@ -120,6 +195,9 @@ python $S $R spectra --xrange 60 90 -t 250 500 700  # E dN/dE in an x-window
 
 - `--units ion` puts x in `d_i`, t in `1/Omega_ci`, velocities in `v_A` and
   temperatures in units of their initial value.
+- `--frame piston` measures x from the piston (`x - x_piston(t)`), for every
+  command that has x on an axis. With a moving window, x-t diagrams are drawn
+  on a common grid, and the area outside the box at each time stays blank.
 - `--save FILE` writes the figure instead of showing it. Without a display (for
   example on LUMI), the figure is saved to `<command>.png` automatically.
 - Quantities: `N_s`, `N`, `B[xyz]`, `B` (=|B|), `E[xyz]`, `J[xyz]`, `V[xyz]_s`,
@@ -136,7 +214,9 @@ plasma at rest there. In the 1D test, electrons in the last ~25 `d_e` cool from
 `T_e = 0.005` to about `0.003`, and the density shows a ~20% bump. This stays far
 upstream of the shock. Keep the shock at least a few tens of `d_e` away from
 the layer, or switch `x_max` to `CONDUCTOR`, which has no damping but reflects
-any waves that run ahead of the shock.
+any waves that run ahead of the shock. With a moving window the plasma flows
+through the layer instead; see [Moving window](#moving-window) for how this
+is handled.
 
 On macOS, also pass `-D CMAKE_DISABLE_FIND_PACKAGE_Kokkos=ON
 -D CMAKE_DISABLE_FIND_PACKAGE_adios2=ON` when the libraries are not installed.

@@ -65,6 +65,7 @@
   Bmag              = 1.0    # upstream field [B0]
   Btheta            = 90.0   # angle between B and the shock normal (x) [deg]
   Bphi              = 0.0    # azimuth of B around x [deg] (0 -> B in the x-z plane)
+  moving_window     = false  # true: box follows the piston (see *_window.toml)
 
 [output]
   format        = "BPFile"

@@ -29,10 +29,16 @@ Quantities (-q)
 Common options
   -t ...           times (nearest snapshot): numbers, `first`, `last`, `all`
   --units ion      x in d_i, t in 1/Omega_ci, V in v_A (default: code: d_e, 1/omega_pe, c)
-  --xrange A B     restrict x (in the chosen units)
+  --xrange A B     restrict x (in the chosen units and frame)
+  --frame piston   measure x from the piston, x - x_piston(t) (default: lab
+                   frame = upstream rest frame). Handy with a moving window.
   --save FILE      write the figure instead of showing it; with several times
                    (snap/phase), FILE gets a _NNNN suffix per frame
   --lim Q:MIN:MAX  colour/axis limits for a quantity (repeatable)
+
+Moving window (setup.moving_window = true): every snapshot carries its own x
+grid; x-t diagrams are drawn on a common grid with the area outside the box
+left blank.
 
 Reading: uses the `adios2` python module if available, otherwise the `bpls`
 tool of an ADIOS2 build (found on PATH, via --bpls, $BPLS, or in build*/ of
@@ -167,7 +173,7 @@ def find_bpls(user=None):
 class Run:
     """Lazy access to the fields / particles / spectra snapshots of one run."""
 
-    def __init__(self, outdir, bpls=None, units="code"):
+    def __init__(self, outdir, bpls=None, units="code", frame="lab"):
         self.outdir = outdir.rstrip("/")
         try:
             self.io = AdiosBackend()
@@ -187,6 +193,7 @@ class Run:
         self._read_species()
         self._derive_scales()
         self.units = units
+        self.frame = frame
 
     # --- parameters ------------------------------------------------------- #
     def a(self, key, default=None):
@@ -214,6 +221,9 @@ class Run:
         self.t_start = float(self.a("setup.piston_start", 0.0))
         self.temp = float(self.a("setup.temperature", 0.0))
         self.temp_ratio = float(self.a("setup.temperature_ratio", 1.0))
+        ext = np.ravel(np.asarray(self.attrs.get("grid.extent", [0.0, 1.0]), dtype=float))
+        self.x0, self.x1_0 = float(ext[0]), float(ext[1])  # initial box in x
+        self.window = bool(int(float(self.a("setup.moving_window", 0) or 0)))
         masses = [m for _, m in self.species.values()]
         self.mime = max(masses) / min(masses)
         self.de = math.sqrt(2.0) * self.skindepth0  # n_e = n0 / 2 (ppc0 counts both species)
@@ -238,9 +248,17 @@ class Run:
     def Tm(self, t):
         return t * self.wci if self.ion else t
 
+    def xd(self, x, t):
+        """Display x of a position at time t: chosen units and frame."""
+        x = np.asarray(x, dtype=float)
+        if self.frame == "piston":
+            x = x - self.piston_x(t)
+        return self.X(x)
+
     @property
     def xlabel(self):
-        return r"$x\ [d_i]$" if self.ion else r"$x\ [d_e]$"
+        var = r"x - x_p" if self.frame == "piston" else "x"
+        return rf"${var}\ [d_i]$" if self.ion else rf"${var}\ [d_e]$"
 
     @property
     def ylabel(self):
@@ -255,7 +273,8 @@ class Run:
         return r"$t\ [\Omega_{ci}^{-1}]$" if self.ion else r"$t\ [\omega_{pe}^{-1}]$"
 
     def piston_x(self, t):
-        return self.vp * max(t - self.t_start, 0.0)
+        x = self.x0 + self.vp * max(t - self.t_start, 0.0)
+        return x if self.window else min(x, self.x1_0)
 
     # --- snapshots -------------------------------------------------------- #
     def times(self, kind="fields"):
@@ -438,8 +457,8 @@ def auto_lim(arr, signed, lim=None):
     return (min(lo, 0.0) if lo > -0.1 * hi else lo, hi if hi > lo else lo + 1)
 
 
-def xmask(run, x, xrange):
-    X = run.X(x)
+def xmask(X, xrange):
+    """Mask for display coordinates X within --xrange."""
     if not xrange:
         return np.ones_like(X, dtype=bool)
     return (X >= xrange[0]) & (X <= xrange[1])
@@ -469,6 +488,11 @@ def cmd_info(run, args):
     print(f"dimension    : {run.dim}D, grid {run.a('grid.resolution')}, extent {run.attrs.get('grid.extent')}")
     print(f"boundaries   : fields {run.attrs.get('grid.boundaries.fields')}, "
           f"particles {run.attrs.get('grid.boundaries.particles')}")
+    if run.window:
+        xa, _ = run.grid(0)
+        xb, _ = run.grid(len(t) - 1)
+        print(f"moving window: on (follows the piston); box x = {xa[0]:.4g}...{xa[-1]:.4g} "
+              f"at t = {t[0]:.4g}, {xb[0]:.4g}...{xb[-1]:.4g} at t = {t[-1]:.4g}")
     print(f"species      : " + ", ".join(f"#{k} {l} (m={m:g})" for k, (l, m) in run.species.items()))
     print(f"dt           : {run.a('algorithms.timestep.dt'):.4g} / omega_pe, runtime "
           f"{run.a('simulation.runtime'):g}")
@@ -504,8 +528,8 @@ def cmd_snap(run, args):
     for frame, i in enumerate(idx):
         t = run.times()[i]
         x, y = run.grid(i)
-        mk = xmask(run, x, args.xrange)
-        X, Y = run.X(x[mk]), run.X(y)
+        mk = xmask(run.xd(x, t), args.xrange)
+        X, Y = run.xd(x[mk], t), run.X(y)
         two_d = run.dim >= 2 and not args.yavg
         nq = len(args.q)
         if two_d:
@@ -537,7 +561,7 @@ def cmd_snap(run, args):
                     ax.axhline(0, color="0.6", lw=0.5)
                 ax.set_ylabel(label)
             if not args.no_piston and run.vp > 0:
-                ax.axvline(run.X(run.piston_x(t)), color="c", ls="--", lw=0.8)
+                ax.axvline(run.xd(run.piston_x(t), t), color="c", ls="--", lw=0.8)
         axs[-1].set_xlabel(run.xlabel)
         axs[0].set_title(f"t = {run.Tm(t):.4g} {run.tunit}")
         fig.tight_layout()
@@ -551,17 +575,17 @@ def cmd_profiles(run, args):
     tt = run.times()
     idx = run.select(args.t) if args.t else list(
         np.unique(np.linspace(0, len(tt) - 1, min(6, len(tt))).astype(int)))
-    x, _ = run.grid(0)
-    mk = xmask(run, x, args.xrange)
-    X = run.X(x[mk])
     fig, axs = plt.subplots(len(args.q), 1, figsize=(10, 2.2 * len(args.q) + 0.6),
                             sharex=True, squeeze=False)
     cmap = plt.get_cmap("viridis")
     for ax, q in zip(axs[:, 0], args.q):
         for k, i in enumerate(idx):
+            x, _ = run.grid(i)  # own grid per snapshot (moving window)
+            X = run.xd(x, tt[i])
+            mk = xmask(X, args.xrange)
             arr, label, signed = run.field(i, q)
             prof = smooth(np.nanmean(arr[:, mk], axis=0), args.smooth)
-            ax.plot(X, prof, lw=0.8, color=cmap(k / max(len(idx) - 1, 1)),
+            ax.plot(X[mk], prof, lw=0.8, color=cmap(k / max(len(idx) - 1, 1)),
                     label=f"{run.Tm(tt[i]):.3g}")
         ax.set_ylabel(label)
         if q in lims:
@@ -577,9 +601,16 @@ def cmd_xt(run, args):
 
     lims = parse_lims(args.lim)
     tt = run.times()
-    x, _ = run.grid(0)
-    mk = xmask(run, x, args.xrange)
-    X, T = run.X(x[mk]), run.Tm(tt)
+    T = run.Tm(tt)
+    # common display grid covering every snapshot (the box moves with a
+    # moving window, or in the piston frame); outside a snapshot's box: NaN
+    Xs = [run.xd(run.grid(i)[0], t) for i, t in enumerate(tt)]
+    dX = abs(Xs[0][1] - Xs[0][0])
+    lo_x = min(Xi.min() for Xi in Xs)
+    hi_x = max(Xi.max() for Xi in Xs)
+    X = lo_x + dX * np.arange(int(round((hi_x - lo_x) / dX)) + 1)
+    mk = xmask(X, args.xrange)
+    X = X[mk]
     fig, axs = plt.subplots(1, len(args.q), figsize=(4.2 * len(args.q) + 1, 5),
                             sharey=True, squeeze=False)
     track = shock_track(run, args) if args.track else None
@@ -587,7 +618,8 @@ def cmd_xt(run, args):
         rows = []
         for i in range(len(tt)):
             arr, label, signed = run.field(i, q)
-            rows.append(smooth(np.nanmean(arr[:, mk], axis=0), args.smooth))
+            prof = smooth(np.nanmean(arr, axis=0), args.smooth)
+            rows.append(np.interp(X, Xs[i], prof, left=np.nan, right=np.nan))
         st = np.array(rows)
         lo, hi = auto_lim(st, signed, lims.get(q))
         dt = (T[1] - T[0]) / 2 if len(T) > 1 else 0.5
@@ -596,10 +628,10 @@ def cmd_xt(run, args):
                        cmap="RdBu_r" if signed else "inferno", vmin=lo, vmax=hi)
         fig.colorbar(im, ax=ax, pad=0.01).set_label(label)
         if not args.no_piston and run.vp > 0:
-            ax.plot([run.X(run.piston_x(t)) for t in tt], T, "c--", lw=0.8)
+            ax.plot([run.xd(run.piston_x(t), t) for t in tt], T, "c--", lw=0.8)
         if track is not None:
             ok = np.isfinite(track["xs"])
-            ax.plot(run.X(track["xs"][ok]), T[ok], "w.", ms=3)
+            ax.plot([run.xd(xs, t) for xs, t in zip(track["xs"][ok], tt[ok])], T[ok], "w.", ms=3)
         ax.set_xlim(X[0], X[-1])
         ax.set_xlabel(run.xlabel)
     axs[0, 0].set_ylabel(run.tlabel)
@@ -617,6 +649,7 @@ def shock_track(run, args):
     margin = args.margin_de * run.de
     res = {k: np.full(len(tt), np.nan) for k in ("xs", "r_n", "r_B", "vx_d", "ripple")}
     for i, t in enumerate(tt):
+        x, _ = run.grid(i)  # own grid per snapshot (moving window)
         n2 = run.f(i, f"fN_{s_ion}") / run.n_s0
         prof = smooth(n2.mean(axis=0), nsm)
         above = np.where(prof > args.threshold)[0]
@@ -689,9 +722,10 @@ def cmd_shock(run, args):
 
 def particle_axis(run, s, i, name):
     lab, mass = run.species[s]
+    t = run.times("particles")[i]
     u = {k: run.raw("particles", i, [f"pU{n}_{s}"])[0] for k, n in (("ux", 1), ("uy", 2), ("uz", 3))}
     if name == "x":
-        return run.X(run.raw("particles", i, [f"pX1_{s}"])[0]), run.xlabel
+        return run.xd(run.raw("particles", i, [f"pX1_{s}"])[0], t), run.xlabel
     if name == "y":
         return run.X(run.raw("particles", i, [f"pX2_{s}"])[0]), run.ylabel
     if name in u:
@@ -733,7 +767,7 @@ def cmd_phase(run, args):
                 im = ax.pcolormesh(ea, eb, h.T, norm=LogNorm(), cmap="viridis", shading="flat")
                 fig.colorbar(im, ax=ax, pad=0.01).set_label("counts")
             if args.p[0] == "x" and not args.no_piston and run.vp > 0:
-                ax.axvline(run.X(run.piston_x(tt[i])), color="c", ls="--", lw=0.8)
+                ax.axvline(run.xd(run.piston_x(tt[i]), tt[i]), color="c", ls="--", lw=0.8)
             ax.set_xlabel(la)
             ax.set_ylabel(lb)
         axs[0, 0].set_title(f"t = {run.Tm(tt[i]):.4g} {run.tunit}   (particle output, every "
@@ -757,7 +791,7 @@ def cmd_spectra(run, args):
             dn = np.squeeze(dn)
             if dn.ndim == 2:  # (spatial bin, energy bin)
                 xb = np.ravel(run.raw("spectra", i, ["sX1bn"])[0])
-                xc = run.X(0.5 * (xb[1:] + xb[:-1]))
+                xc = run.xd(0.5 * (xb[1:] + xb[:-1]), tt[i])
                 sel = np.ones_like(xc, dtype=bool)
                 if args.xrange:
                     sel = (xc >= args.xrange[0]) & (xc <= args.xrange[1])
@@ -790,6 +824,8 @@ def main():
     p.add_argument("-s", nargs="+", type=int, default=None, help="species indices (phase, spectra)")
     p.add_argument("-p", nargs=2, default=["x", "ux"], help="phase-space axes (x y ux uy uz E)")
     p.add_argument("--units", choices=["code", "ion"], default="code")
+    p.add_argument("--frame", choices=["lab", "piston"], default="lab",
+                   help="x measured in the lab (upstream rest) frame or from the piston")
     p.add_argument("--xrange", nargs=2, type=float, default=None)
     p.add_argument("--yavg", action="store_true", help="snap: show y-averaged lines in 2D")
     p.add_argument("--smooth", type=int, default=1,
@@ -819,7 +855,7 @@ def main():
             matplotlib.use("Agg")
             if not args.save:
                 args.save = f"{args.command}.png"
-    run = Run(args.outdir, bpls=args.bpls, units=args.units)
+    run = Run(args.outdir, bpls=args.bpls, units=args.units, frame=args.frame)
     if args.q is None:
         args.q = {"snap": ["N_1", "N_2", "Bz", "Ex", "Ey", "Vx_2", "T_2"],
                   "profiles": ["N_2", "Bz", "T_2"],
