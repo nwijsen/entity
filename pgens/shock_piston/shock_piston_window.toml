@@ -28,10 +28,11 @@
     metric = "minkowski"
 
   [grid.boundaries]
-    # x_min: conductor + reflecting wall (the piston stays within 2 cells of it)
-    # x_max: fields matched to the upstream state, particles reflected
-    #        (with the window, the plasma in the MATCH layer is re-thermalized,
-    #        see setup.refresh_width)
+    # x_min: conductor + reflecting wall (the piston stays setup.window_lag to
+    #        window_lag + N_GHOSTS cells from it)
+    # x_max: fields matched to the upstream state (except E_x), particles
+    #        reflected; the plasma leaving the MATCH layer gets new momenta
+    #        (see setup.refresh_width)
     fields    = [["CONDUCTOR", "MATCH"]]
     particles = [["REFLECT", "REFLECT"]]
 
@@ -74,7 +75,9 @@
   Btheta            = 90.0   # angle between B and the shock normal (x) [deg]
   Bphi              = 0.0    # azimuth of B around x [deg] (0 -> B in the x-z plane)
   moving_window     = true   # box follows the piston, fresh plasma enters at x_max
-  # refresh_width   = 20.0   # [d_e] re-thermalized zone at x_max (default: match.ds)
+  # refresh_width   = 0.8    # [d_e] band at the inner edge of the MATCH layer where the
+                             # plasma gets new momenta at every shift (default: 4 shifts,
+                             # wider if hot electrons could cross it in one; 0.0 = off)
 
 [output]
   format        = "BPFile"
