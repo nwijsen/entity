@@ -328,6 +328,8 @@ namespace ntt {
     std::vector<unsigned int> g_local_subdomain_indices;
 
     Mesh<M>                             g_mesh;
+    // extent of the initial grid, from which ShiftByCells places the edges
+    const boundaries_t<real_t>          g_extent0;
     const std::map<std::string, real_t> g_metric_params;
     const std::vector<ParticleSpecies>  g_species_params;
 

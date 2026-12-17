@@ -41,6 +41,7 @@ namespace ntt {
     : g_ndomains { global_ndomains }
     , g_decomposition { global_decomposition }
     , g_mesh { global_ncells, global_extent, metric_params, global_flds_bc, global_prtl_bc }
+    , g_extent0 { global_extent }
     , g_metric_params { metric_params }
     , g_species_params { species_params } {
 #if defined(MPI_ENABLED)
