@@ -147,9 +147,13 @@ shock.
 - **Output.** `X1`, `pX1_s` and the spectra bins are lab-frame (upstream rest
   frame) coordinates, and every snapshot has its own x grid. The plotting
   script handles this; `--frame piston` measures x from the piston instead.
-- **Single precision.** The box edges accumulate round-off as the box moves
-  (~1e-3 `d_e` after 600 shifts). The piston is placed from exact cell counts,
-  so it is not affected.
+- **Single precision.** The window needs the fix to entity's `ShiftByCells`
+  on this branch, which places every box edge on the initial grid. Before it,
+  each shift added round-off to the edges, and the cell size the metric
+  recomputes from them drifted until a 2D run stopped with `dx2 must be equal
+  to dx1 in 2D` (the phase C run on LUMI after 78 shifts, on the last of 8
+  ranks of 300 cells; one rank lasts longer). The piston is placed from exact
+  cell counts, so it was never affected.
 
 ### Test (1D, local, same physics as the 1D test above)
 

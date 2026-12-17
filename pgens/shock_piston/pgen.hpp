@@ -399,7 +399,7 @@ namespace user {
     auto PistonPosition(simtime_t time) const -> real_t {
       if (moving_window) {
         // offset from the current window edge, from exact cell counts (the
-        // shifted mesh extent accumulates round-off in single precision)
+        // mesh extent is rounded to single precision)
         const auto offset = PistonTravel(time) -
                             static_cast<double>(WindowCells(time)) *
                               static_cast<double>(dx0);
