@@ -1,0 +1,97 @@
+# Test 2: a piston-driven shock runs into a facing current sheet (1D, moving
+# window). Same plasma and piston as shock_piston's phase C runs:
+#
+#   m_i/m_e = 25, beta_i = beta_e = 1 (T_i = T_e), omega_pe / Omega_ce = 10,
+#   v_piston = 0.09 c (4.5 v_A,i; the shock runs at ~6.5-7 v_A,i),
+#   5 cells per d_e, S3 shapes, 2 filter passes.
+#
+# The sheet (L = 1 d_i, n_cs = n0) sits 40 d_i from where the piston starts, so
+# that the shock has formed and gone through a cycle of its reformation before
+# it gets there at t ~ 6 / Omega_ci; the run then follows it for another
+# ~8 / Omega_ci.
+# Control run without the sheet: csheet_geometry = "none" and Bphi = -90, which
+# gives the same field (-B0 along y) in front of the piston.
+# Build with -D deposit=esirkepov -D shape_order=3.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "shock_csheet_window"
+  engine  = "srpic"
+  runtime = 3600.0          # [1/omega_pe] = 14.4 / Omega_ci
+
+[grid]
+  resolution = [2400]
+  extent     = [[0.0, 480.0]]   # [d_e] = 96 d_i (initial position; the box moves)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"]]
+    particles = [["REFLECT", "REFLECT"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx = 0.09 / omega_pe
+
+[particles]
+  ppc0 = 128.0              # both species together (64 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 6e5          # 1.6e5 at t = 0, +1e5 swept up by the window
+
+  [[particles.species]]
+    label    = "i+"
+    mass     = 25.0
+    charge   = 1.0
+    maxnpart = 6e5
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005  # background kT_e / (m_e c^2)
+  temperature_ratio = 1.0    # T_i / T_e
+  Bmag              = 1.0
+  Btheta            = 90.0
+  Bphi              = 90.0   # B_y = B0 tanh((x - x_cs) / L); -90: reversed
+  moving_window     = true
+  window_lag        = 6      # [cells] = N_GHOSTS (3 for S3) + 1 + current_filters
+  csheet_geometry   = "facing"
+  x_cs              = 200.0  # [d_e] = 40 d_i from the piston's start
+  L                 = 5.0    # [d_e] half-thickness = 1 d_i (the default)
+  n_cs              = 1.0    # [n0] peak density of the Harris population
+  Bg                = 0.0    # [B0] guide field along z
+
+[output]
+  format = "BPFile"
+
+  [output.fields]
+    interval   = 250         # every 0.09 / Omega_ci
+    quantities = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+
+  [output.particles]
+    enable   = true
+    stride   = 1             # all particles, on field-output steps: Gauss's law
+    interval = 2500          # and the particle number can be checked
+
+  [output.spectra]
+    enable = false
+
+[diagnostics]
+  log_level = "WARNING"
+  interval  = 1000
+
+[checkpoint]
+  interval_time = 1e9

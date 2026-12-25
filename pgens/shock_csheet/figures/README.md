@@ -1,0 +1,14 @@
+# shock_csheet: key figures
+
+Figures from the tests described in [`../README.md`](../README.md), made with
+`shock_csheet.py`. Physics throughout: `m_i/m_e = 25`, `beta_i = beta_e = 1`,
+`omega_pe/Omega_ce = 10`, piston at 0.09 `c`, B along +-y (in the simulation
+plane), sheet with `L = 1 d_i` and `n_cs = n0` facing the shock.
+
+| Figure | Content |
+|---|---|
+| `equilibrium_1d.png` | Test 1: profiles of the sheet at the start, the middle and the end of 12/`Omega_ci` against the derived ones; its position, width, balance and temperatures against time |
+| `shock_1d.png` | Test 2: x-t diagrams of the shock crossing the sheet, shock position against the run without a sheet, profiles, the null, the current around it and the compression on each side |
+| `shock_1d_ions.png` | Test 2: ion phase space around the front before, during and after the crossing, with and without the sheet; the burst of ions that leaves through the null |
+| `tearing_2d.png` | Test 3: maps of the ion density and of `J_z` around the null, with field lines, before, during and after the crossing; the flux function along the null line, its modes, and the reconnected flux against the same sheet without the shock (grey bands: the front is in the sheet) |
+| `tearing_origin.png` | Test 3, what makes the sheet tear: reconnected flux against time. Left: the sheet swept up by the shock: test 3, the same with another random seed, with `T_y` set to `T_z` around the null from t = 1.9 or 3.2/`Omega_ci` on, and without a shock. Right: the squeezed sheet at rest, isotropic or hotter across B by the factors given. Horizontal line: 0.3 `B0 d_e`, the least flux that counts as an island. Made with `rest_flux.py` of the run folder |
