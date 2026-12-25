@@ -1,0 +1,95 @@
+# Piston-driven shock with a cut downstream (1D, B in the plane): the box holds
+# only the last downstream_length behind the front instead of all the shocked
+# plasma. See "Cutting the downstream" in README.md. Same plasma and numerics as
+# phaseC_s3_c5_window_bphi90.toml, with ppc0 = 128 instead of 64 (build with
+# -D deposit=esirkepov -D shape_order=3):
+#
+#   m_i/m_e = 25, beta_i = beta_e = 1 (T_i = T_e), M_A = v_piston / v_A,i = 4.5,
+#   omega_pe / Omega_ce = 10, theta_Bn = 90 deg, B along y.
+#
+# Units: length in electron skin depths d_e, time in 1/omega_pe (c = 1);
+# d_i = 5 d_e, 1/Omega_ci = 250 / omega_pe.
+# Box: 60 d_i = 20 d_i of downstream + 2 d_i (cut_margin) + the upstream. The
+# first cut comes at ~9 / Omega_ci, then one every ~0.8 / Omega_ci. From
+# ~8 / Omega_ci on the shock runs into plasma that came in through x_max.
+
+[simulation]
+  name    = "shock_piston_cut"
+  engine  = "srpic"
+  runtime = 7500.0          # [1/omega_pe] = 30 / Omega_ci
+
+[grid]
+  resolution = [1500]            # 5 cells per d_e
+  extent     = [[0.0, 300.0]]    # [d_e] = 60 d_i (initial position; the box moves)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"]]
+    particles = [["REFLECT", "REFLECT"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx = 0.09 / omega_pe
+
+[particles]
+  ppc0 = 128.0              # both species together (64 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 1e6
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 1e6
+    n_payloads_real = 1       # time of an ion's last reflection off the piston or wall (0: none)
+    # tracking = true         # ion numbers, for downstream_cut.py compare
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 90.0
+  Bphi              = 90.0   # B along y, in the plane of a 2D box
+  moving_window     = true
+  downstream_length = 100.0  # [d_e] downstream to keep behind the front (20 d_i)
+  cut_margin        = 10.0   # [d_e] cut once it is this much longer, by this much (2 d_i);
+                             # other lengths and margins made this shock 1-3% slower (README.md)
+  cut_particles     = "wall" # what particles do at the wall: reflect
+
+[output]
+  format        = "BPFile"
+  interval_time = 125.0      # 0.5 / Omega_ci
+
+  [output.fields]
+    quantities = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+
+  [output.particles]
+    enable = true
+    stride = 10               # downstream_cut.py needs 1
+
+  [output.spectra]
+    enable = false
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2

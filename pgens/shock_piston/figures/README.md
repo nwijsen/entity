@@ -34,6 +34,24 @@ sets the resolution. Choice: Esirkepov S3, 2 filter passes, 5 cells per d_e
 | `window_check_2d.png`, `window_fluct_2d.png` | the same in 2D, and the field fluctuations near the MATCH layer |
 | `fluct1d_xt_piston_frame.png` | 1D x-t diagrams in the piston frame: no disturbance from the piston reaches the upstream |
 
+## Cutting the downstream
+
+1D runs with 10, 20 and 30 d_i of downstream kept against the same run with all
+of it: 30 / Omega_ci (`downstream_cut.py compare`), and longer runs to
+60 / Omega_ci (plotted by a script that is with the runs; see `../README.md`).
+
+| Figure | Content |
+|---|---|
+| `downstream_cut.png` | front position, reformation, plasma velocity behind the front, ion energies, how close ions from the wall come to the front, difference in abs(B) |
+| `downstream_cut_maps.png` | difference in abs(B) over distance from the front and time (black line: the wall; white: not compared, before the first cut or where its wave has not come yet); below, for comparison, the full run with other random numbers |
+| `downstream_cut_long.png` | the longer runs: ion velocity behind the front with all of the downstream and with 20 and 30 d_i kept (black line: the wall), and how far the front is ahead of the full run |
+
+Result: 10 d_i disturbs the shock (front falls behind, weaker reformation,
+fewer energetic ions), 20 d_i hardly; no ion that has been at the wall comes back
+to the front. In the longer runs 30 d_i makes the shock 3% slower, while 20 d_i
+keeps pace: a train of waves reaches far downstream, and what matters is where in
+it the wall sits.
+
 ## Phase C: 2D production setup on LUMI
 
 `phaseC_s3_c5_window.toml`: S3, 2 passes, 5 cells per d_e, ppc0 = 64, moving

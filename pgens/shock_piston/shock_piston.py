@@ -224,6 +224,11 @@ class Run:
         ext = np.ravel(np.asarray(self.attrs.get("grid.extent", [0.0, 1.0]), dtype=float))
         self.x0, self.x1_0 = float(ext[0]), float(ext[1])  # initial box in x
         self.window = bool(int(float(self.a("setup.moving_window", 0) or 0)))
+        self.downstream_length = self.cut_margin = 0.0  # 0: the run does not cut its downstream
+        if self.window:  # look at the last output: a restart can have added the cuts
+            last = self.io.attributes(self.files["fields"][-1])
+            self.downstream_length, self.cut_margin = (
+                float(np.ravel(last.get(f"setup.{k}", 0.0))[0]) for k in ("downstream_length", "cut_margin"))
         masses = [m for _, m in self.species.values()]
         self.mime = max(masses) / min(masses)
         self.de = math.sqrt(2.0) * self.skindepth0  # n_e = n0 / 2 (ppc0 counts both species)
@@ -273,8 +278,28 @@ class Run:
         return r"$t\ [\Omega_{ci}^{-1}]$" if self.ion else r"$t\ [\omega_{pe}^{-1}]$"
 
     def piston_x(self, t):
+        """Position of the piston (after a cut of the downstream: of the wall)."""
         x = self.x0 + self.vp * max(t - self.t_start, 0.0)
-        return x if self.window else min(x, self.x1_0)
+        if not self.window:
+            return min(x, self.x1_0)
+        return x + self.cut_x(t)
+
+    def cut_x(self, t):
+        """How far cuts have moved the wall ahead of the piston's own path, by the last field
+        output up to time t. As in pgen.hpp (CutCells): where the box is, minus where the
+        window alone would have put it."""
+        if not self.cut_margin:
+            return 0.0
+        i = max(int(np.searchsorted(self.times(), t + 1e-3)) - 1, 0)
+        dx = (self.x1_0 - self.x0) / int(np.ravel(self.attrs["grid.resolution"])[0])
+        order = int(self.a("algorithms.deposit.order", 1))
+        ghosts = 2 if order <= 1 else (order + 1) // 2 + 1
+        lag = int(self.a("setup.window_lag", ghosts + 1 + int(self.a("algorithms.current_filters"))))
+        travel = self.vp * max(self.times()[i] - self.t_start, 0.0)
+        window = max(math.floor(travel / dx) - lag, 0) // ghosts * ghosts
+        step = ghosts * math.floor(np.float32(self.cut_margin) / (np.float32(ghosts) * np.float32(dx)) + 0.5)
+        cells = round((self.grid(i)[0][0] - self.x0) / dx - 0.5) - window
+        return step * round(cells / step) * dx  # whole cuts: `window` can be one shift off by round-off
 
     # --- snapshots -------------------------------------------------------- #
     def times(self, kind="fields"):

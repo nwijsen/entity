@@ -7,12 +7,14 @@
 #include "arch/kokkos_aliases.h"
 #include "traits/pgen.h"
 #include "utils/error.h"
+#include "utils/formatting.h"
+#include "utils/log.h"
 #include "utils/numeric.h"
 
 #include "archetypes/field_setter.h"
 #include "archetypes/moving_window.h"
-#include "archetypes/piston.h"
 #include "archetypes/utils.h"
+#include "downstream_cut.hpp"
 #include "framework/containers/particles.h"
 #include "framework/domain/domain.h"
 #include "framework/domain/metadomain.h"
@@ -21,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <utility>
 
 /*
@@ -49,7 +52,17 @@
  * - The upstream now flows through the MATCH layer, which cools it a
  *   little. At every shift, all plasma within refresh_width of the layer's
  *   inner edge gets new momenta from the upstream Maxwellian.
- * - The window position is a function of time only, so restarts work.
+ * - Without cuts (below) the window position is a function of time only, so
+ *   restarts work.
+ *
+ * Cutting the downstream (setup.downstream_length, 1D only, needs the window):
+ * the box then holds a downstream of that length instead of all of it.
+ * - Whenever the downstream is longer than downstream_length + cut_margin, the
+ *   piston jumps ahead by cut_margin, and the box with it. The plasma it jumps
+ *   over is removed; from then on it is a wall that moves at the same velocity.
+ * - Restarts work: where the box sits tells how much has been cut (CutCells).
+ * - downstream_cut.hpp has the parts, and the choice of what particles do at
+ *   the wall (cut_particles).
  *
  * setup.piston = false: no piston, a uniform plasma at rest (with periodic x
  * boundaries, the numerical-heating test of RESOLUTION.md).
@@ -187,6 +200,11 @@ namespace user {
     static constexpr int window_shift { static_cast<int>(N_GHOSTS) };
     // minimum gap between the window edge (x_min) and the piston [cells]
     const int window_lag;
+    // length to which the downstream is cut (0: never), length of one cut
+    // [cells, whole window shifts], and what particles do at the wall
+    const real_t       downstream_length;
+    const int          cut_step;
+    const CutParticles cut_particles;
 
     PGen(const SimulationParams& p, Metadomain<S, M>& m)
       : params { p }
@@ -223,7 +241,18 @@ namespace user {
           "setup.window_lag",
           static_cast<int>(N_GHOSTS) + 1 +
             static_cast<int>(params.template get<unsigned short>(
-              "algorithms.current_filters"))) } {
+              "algorithms.current_filters"))) }
+      , downstream_length { params.template get<real_t>(
+          "setup.downstream_length",
+          ZERO) }
+      , cut_step { (downstream_length > ZERO)
+                     ? window_shift *
+                         static_cast<int>(std::lround(
+                           params.template get<real_t>("setup.cut_margin") /
+                           (static_cast<real_t>(window_shift) * dx0)))
+                     : 0 }
+      , cut_particles { CutParticlesFrom(
+          params.template get<std::string>("setup.cut_particles", "wall")) } {
       raise::ErrorIf(metadomain.species_params().size() != 2,
                      "shock_piston: needs exactly two species, electrons (1) "
                      "and ions (2)",
@@ -258,6 +287,40 @@ namespace user {
       raise::ErrorIf(refresh_width > ZERO and not(moving_window and match_at_xmax),
                      "shock_piston: setup.refresh_width needs the moving window "
                      "and a MATCH layer at x_max",
+                     HERE);
+      const auto cuts = (downstream_length > ZERO);
+      raise::ErrorIf(downstream_length < ZERO,
+                     "shock_piston: setup.downstream_length must be >= 0",
+                     HERE);
+      raise::ErrorIf(not cuts and (params.contains("setup.cut_margin") or
+                                   params.contains("setup.cut_particles")),
+                     "shock_piston: setup.cut_margin and setup.cut_particles need "
+                     "setup.downstream_length",
+                     HERE);
+      raise::ErrorIf(cuts and D != Dim::_1D,
+                     "shock_piston: setup.downstream_length is 1D only so far",
+                     HERE);
+      raise::ErrorIf(cuts and not moving_window,
+                     "shock_piston: setup.downstream_length needs the moving "
+                     "window",
+                     HERE);
+      // (a mismatch of one shift would pass for a cut in CustomPostStep)
+      raise::ErrorIf(cuts and cut_step < 2 * window_shift,
+                     "shock_piston: setup.cut_margin must be at least two window "
+                     "shifts (2 N_GHOSTS cells)",
+                     HERE);
+      const auto room = xmax0 - xmin0 - match_width -
+                        static_cast<real_t>(cut_step + window_lag + window_shift) *
+                          dx0;
+      raise::ErrorIf(cuts and downstream_length > room,
+                     "shock_piston: setup.downstream_length + setup.cut_margin do "
+                     "not fit in the box below the MATCH layer",
+                     HERE);
+      // ions reflected along B run far ahead of the shock and would pass for it
+      raise::ErrorIf(cuts and (Bmag == ZERO or Btheta < static_cast<real_t>(45.0) or
+                               Btheta > static_cast<real_t>(135.0)),
+                     "shock_piston: setup.downstream_length needs a "
+                     "quasi-perpendicular field (setup.Btheta from 45 to 135)",
                      HERE);
     }
 
@@ -395,6 +458,16 @@ namespace user {
       return (cells > 0) ? (cells / window_shift) * window_shift : 0;
     }
 
+    // cells by which cuts have moved the wall ahead of the piston's own path. The
+    // box moves with the wall, so where it sits tells (also after a restart).
+    auto CutCells(simtime_t time) const -> long {
+      return std::lround(
+               (static_cast<double>(metadomain.mesh().extent(in::x1).first) -
+                static_cast<double>(xmin0)) /
+               static_cast<double>(dx0)) -
+             WindowCells(time);
+    }
+
     // piston position [physical units] at time t
     auto PistonPosition(simtime_t time) const -> real_t {
       if (moving_window) {
@@ -410,9 +483,9 @@ namespace user {
     }
 
     struct CustomPrtlUpdate {
-      real_t x_piston; // piston position at the start of the timestep
-      real_t v_piston; // piston 3-velocity [c]
-      bool   enabled;  // false: no piston (setup.piston = false)
+      bool             enabled; // false: no piston (setup.piston = false)
+      CutParticles     at_wall;
+      WallParticles<M> wall;
 
       Inline void operator()(prtlidx_t                        p,
                              const kernel::sr::PusherContext& ctx,
@@ -422,21 +495,32 @@ namespace user {
         if (not enabled) {
           return;
         }
-        // left piston (pushes in +x), all species are massive
-        arch::Piston<M>(p, ctx.dt, particles, metric, x_piston, v_piston, true, true);
+        switch (at_wall) {
+          case CutParticles::wall:
+            wall(p, ctx.dt, particles, metric);
+            break;
+        }
       }
     };
 
     template <class DOM>
-    auto CustomParticleUpdate(simtime_t time, spidx_t, DOM&) const {
+    auto CustomParticleUpdate(simtime_t time, spidx_t sp, DOM& domain) const {
       if (not piston_enabled) {
-        return CustomPrtlUpdate { ZERO, ZERO, false };
+        return CustomPrtlUpdate { false, CutParticles::wall, {} };
       }
       const auto x_p    = PistonPosition(time);
       // stop the piston before it starts, and once it leaves the box
       const auto moving = (static_cast<real_t>(time) >= piston_start) and
                           (moving_window or (x_p < xmax0));
-      return CustomPrtlUpdate { x_p, moving ? piston_velocity : ZERO, true };
+      // up to the first cut the wall is the piston that drives the shock
+      return CustomPrtlUpdate {
+        true,
+        (CutCells(time) > 0) ? cut_particles : CutParticles::wall,
+        { x_p,
+          moving ? piston_velocity : ZERO,
+          static_cast<real_t>(time) + dt,
+          domain.species[sp - 1].npld_r() > 0 }
+      };
     }
 
     // new momenta from the upstream Maxwellian for all plasma with
@@ -477,37 +561,54 @@ namespace user {
       }
     }
 
-    void CustomPostStep(timestep_t, simtime_t time, Domain<S, M>& domain) {
-      DampTransverseMeanE(domain);
-      if (not moving_window) {
-        return;
-      }
-      // the box must sit where WindowCells puts it. After a restart with a
-      // different window_lag (or current_filters / shape order, which set its
-      // default) it would not, and the piston would be placed inside the
-      // plasma. A real mismatch is a whole number of shifts; the box edges
-      // only drift by single-precision round-off.
-      raise::ErrorIf(
-        std::abs(static_cast<double>(metadomain.mesh().extent(in::x1).first) -
-                 static_cast<double>(xmin0) -
-                 static_cast<double>(WindowCells(time)) * static_cast<double>(dx0)) >
-          0.5 * static_cast<double>(window_shift) * static_cast<double>(dx0),
-        "shock_piston: the window position does not match setup.window_lag. "
-        "A restart reads [setup] from the checkpoint's meta-*.toml: set "
-        "window_lag there to the run's value (0 for checkpoints written "
-        "before the lag existed)",
-        HERE);
-      // the step just taken moved the piston to x_p(time + dt)
-      const auto shift = WindowCells(time + static_cast<simtime_t>(dt)) -
-                         WindowCells(time);
-      if (shift <= 0) {
-        return;
-      }
-      raise::ErrorIf(shift != window_shift,
-                     "shock_piston: piston moved more than one window shift "
-                     "in a single step",
+    // Cut the downstream once it is cut_step longer than downstream_length: at the
+    // end of the step from `time`, before the window shifts, remove the plasma
+    // behind the new wall. Returns whether it did; the box must then follow.
+    auto CutDownstream(Domain<S, M>& domain, simtime_t time) const -> bool {
+      const auto dx       = static_cast<double>(dx0);
+      const auto time_end = time + static_cast<simtime_t>(dt);
+      const auto n_cells  = metadomain.mesh().n_active(in::x1);
+      // density averaged over 5 d_e, with d_e = sqrt(2) skindepth0
+      const auto front    = FindFront<S, M>(
+        domain,
+        n_cells,
+        HALF * params.template get<real_t>("particles.ppc0"),
+        static_cast<int>(2.5 * std::sqrt(2.0) *
+                         params.template get<real_t>("scales.skindepth0") / dx));
+      const auto x_wall = PistonTravel(time_end) / dx -
+                          static_cast<double>(WindowCells(time));
+      const auto longest = static_cast<double>(downstream_length) / dx +
+                           static_cast<double>(cut_step);
+      // plasma compressed less than twofold is longer than the piston's travel
+      raise::ErrorIf(front == 0.0 and PistonTravel(time_end) / dx > longest,
+                     "shock_piston: setup.downstream_length needs a shock that "
+                     "compresses the ions more than twofold, and there is none",
                      HERE);
+      if (front - x_wall < longest) {
+        return false;
+      }
+      const auto x_cut   = x_wall + static_cast<double>(cut_step);
+      const auto removed = RemoveBehind<S, M>(domain, params, n_cells, x_cut);
+      const auto x_min   = static_cast<double>(
+        metadomain.mesh().extent(in::x1).first);
+      auto message = fmt::format(
+        "downstream cut at t = %.2f: wall from x = %.2f to %.2f, front at %.2f, "
+        "removed %u electrons and %u ions",
+        time_end,
+        x_min + x_wall * dx,
+        x_min + x_cut * dx,
+        x_min + front * dx,
+        removed[0],
+        removed[1]);
+      if (domain.species[1].npld_r() > 0) {
+        message += fmt::format(" (%u of them have been at the wall)", removed[2]);
+      }
+      info::Print(message);
+      return true;
+    }
 
+    // move the box ahead by window_shift cells
+    void ShiftWindow(Domain<S, M>& domain) {
       // all plasma is ahead of the piston, i.e. beyond the cells that are
       // about to be dropped; remove anything left there just in case, so
       // that no live particle ends up outside the box
@@ -590,6 +691,8 @@ namespace user {
             slab.push_back(Range::All);
           }
         }
+        const npart_t n_old[2] = { domain.species[0].npart(),
+                                   domain.species[1].npart() };
         arch::InjectUniformMaxwellians<S, M>(
           params,
           domain,
@@ -600,6 +703,63 @@ namespace user {
             std::vector<real_t> { ZERO, ZERO, ZERO } },
           false,
           slab);
+        // the injector keeps the wall labels of the slots it reuses
+        for (auto s { 0u }; s < 2u; ++s) {
+          auto& species = domain.species[s];
+          if (species.npld_r() > 0) {
+            auto label = species.pld_r;
+            Kokkos::parallel_for(
+              "ClearLabels",
+              CreateParticleRangePolicy<Dim::_1D>({ n_old[s] }, { species.npart() }),
+              Lambda(prtlidx_t p) { label(p, 0) = ZERO; });
+          }
+        }
+      }
+    }
+
+    void CustomPostStep(timestep_t, simtime_t time, Domain<S, M>& domain) {
+      DampTransverseMeanE(domain);
+      if (not moving_window) {
+        return;
+      }
+      // the box must sit where WindowCells puts it, plus whole cuts. After a
+      // restart with a different window_lag (or current_filters / shape order,
+      // which set its default) it would not, and the piston would be placed
+      // inside the plasma. A new cut_margin must divide what has been cut.
+      const auto cut_so_far = CutCells(time);
+      raise::ErrorIf(
+        (cut_step == 0) ? (cut_so_far != 0)
+                        : (cut_so_far < 0 or cut_so_far % cut_step != 0),
+        "shock_piston: the window position does not match setup.window_lag "
+        "(or setup.downstream_length and setup.cut_margin). A restart reads "
+        "[setup] from the checkpoint's meta-*.toml: set them there to the run's "
+        "values (window_lag = 0 for checkpoints written before the lag existed)",
+        HERE);
+      // the step just taken moved the piston to x_p(time + dt)
+      const auto time_end = time + static_cast<simtime_t>(dt);
+      const auto shift    = WindowCells(time_end) - WindowCells(time);
+      if (shift > 0) {
+        raise::ErrorIf(shift != window_shift,
+                       "shock_piston: piston moved more than one window shift "
+                       "in a single step",
+                       HERE);
+        auto n_shifts { 1 };
+        if constexpr (D == Dim::_1D) {
+          if (cut_step > 0 and CutDownstream(domain, time)) {
+            n_shifts += cut_step / window_shift;
+          }
+        }
+        for (auto n { 0 }; n < n_shifts; ++n) {
+          ShiftWindow(domain);
+        }
+      }
+      if constexpr (D == Dim::_1D) {
+        if (CutCells(time_end) > 0) {
+          HoldFieldsBehind<S, M>(domain,
+                                 PistonTravel(time_end) / static_cast<double>(dx0) -
+                                   static_cast<double>(WindowCells(time_end)),
+                                 piston_velocity);
+        }
       }
     }
   };

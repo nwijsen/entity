@@ -240,6 +240,8 @@ def gauss(run, meta, order, r):
     stride = int(run.a("output.particles.stride", 1))
     if stride != 1:
         return None, f"the particle output has stride {stride} (needs 1)"
+    if run.cut_margin:
+        return None, "the run has cuts of the downstream (use downstream_cut.py check)"
     tf, tp = run.times("fields"), run.times("particles")
     ny = int(meta.get("ny", 1))
     ns = 0.5 * meta["ppc"]  # particles per cell per species (upstream)
