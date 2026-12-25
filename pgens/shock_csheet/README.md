@@ -8,9 +8,10 @@ In short ([tests](#tests)): without the piston the sheet stays in equilibrium fo
 12/`Omega_ci` tested. In 1D a shock of `M_A` = 7 crosses it, squeezes it to half its
 width and goes on at the same speed; nothing reconnects. In 2D, with B in the plane,
 five magnetic islands appear 0.3/`Omega_ci` after the front has reached the null, at
-places set by the density ripples behind the front. `shock_piston` itself is not
-touched: its output is the same, bit for bit. [Proposed next](#a-lumi-sized-run): 96 x
-40 `d_i`, `ppc0 = 64`, 20/`Omega_ci`, 2.3 h on one LUMI-G node.
+places set by the density ripples behind the front. With a guide field of 0.5 `B0` the
+sheet tears later, and five to ten times less flux reconnects. `shock_piston` itself is
+not touched: its output is the same, bit for bit. [Proposed next](#a-lumi-sized-run):
+96 x 40 `d_i`, `ppc0 = 64`, 20/`Omega_ci`, 2.3 h on one LUMI-G node.
 
 The piston, the moving window, the `MATCH` layer, the refresh band and the
 restart guard are those of `shock_piston`; its README describes them and the
@@ -470,6 +471,41 @@ the noise there.)
   plasma back to the X-points: the flux rises for another 0.3/`Omega_ci`, stands still
   at 2 `B0 d_e` from t = 3.5 to 4 and then grows again to that of test 3 at t = 5.
 
+**With a guide field it tears later, into fewer and weaker islands.** One run of test 3
+with `Bg = 0.5` (4.4 h on 4 threads). Away from the sheet, B then points 27° out of the
+simulation plane and is 1.12 times as strong. The front is as fast as in test 3, so
+`M_A` is 6.2 instead of 7, and it squeezes the sheet as much, to a half-width of 2.6
+`d_e` (test 3: 2.7). Figure: [`figures/tearing_guide.png`](figures/tearing_guide.png).
+
+| t [1/`Omega_ci`] | reconnected flux [`B0 d_e`]: mean (largest) | in test 3 | islands (mean) | in test 3 | their mean width [`d_e`] | in test 3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2.6-3.9 | 0.30 (0.59) | 1.4 (2.8) | 1.3 | 5.1 | 2.6 | 3.7 |
+| 3.9-5.2 | 0.57 (0.66) | 5.8 (6.9) | 3.7 | 5.2 | 3.1 | 5.8 |
+| 5.2-6.4 | 0.57 (0.73) | 5.4 (6.0) | 2.3 | 4.4 | 3.4 | 5.5 |
+
+- **Flux.** About five times lower than in test 3 until t = 4 and ten times from then
+  on: it stays at 0.4-0.7 `B0 d_e`, while that of test 3 doubles again. This is not
+  chance: with the other random seed (to t = 4.2) the flux is 65-100% of that in test 3.
+- **Timing.** The front reaches the null at the same time (t = 2.43; test 3: 2.46), but
+  the first islands pass 0.3 `B0 d_e` only at t = 3.56 (test 3: 2.65). Before t = 3.5
+  the flux cannot be told from the noise of a heated sheet (up to 0.28 `B0 d_e` in the
+  isotropic one at rest). It grows fastest at t = 3.7, by 0.003 `B0 c` or 0.03 `v_A B`,
+  ten times slower than in test 3.
+- **Number of islands.** At most five (t = 3.8-4.0), and one or two from t = 5.8 on
+  (test 3: six and four). Each holds only 0.3-0.6 `B0 d_e`, so their number depends on
+  the least flux that counts: with 0.2 `B0 d_e` both runs have five at t = 3.9-5.2, with
+  0.5 `B0 d_e` this one has one and test 3 still five.
+- **The cause is open.** Two things that help test 3 to tear are weaker, and this run
+  cannot separate them. The ripples of the front are 0.03-0.08 `n0` rms while it crosses
+  the sheet, not 0.16-0.28 (t = 1.9-2.3), and X-points no longer form at their dense
+  spots (correlation +0.2, chance ±0.2; in test 3 -0.7). And around the null the ions
+  are only 4-5 times hotter across the reversing field than along it (mean of `T_x` and
+  `T_z` over `T_y`, t = 2.3-2.8), not 15-19 times.
+- **A later crossing may differ.** The ripples do grow, to 0.13-0.22 `n0` at t =
+  5.9-6.4, nearly as strong as those of test 3 when its front met the sheet. In the run
+  proposed below, where the front reaches the sheet at t = 5.9, a guide field may
+  therefore matter less.
+
 These runs have 8 particles per cell and species at the upstream density. From t = 4 on
 the flux also varies over the whole length of the box (the 16 `d_i` mode in
 `tearing_2d.png`), so the box limits how far the islands can merge. The flux at which
@@ -620,9 +656,9 @@ holds 4-6 islands at the start and compares one to one with the control.
 - **`shock_piston.py` swaps x and y for square 2D grids** (`nx = ny`) from CPU runs: it
   tells the axes apart by the shape of the arrays. `shock_csheet.py` takes the order
   from the file.
-- **Physics left open:** what the ion streams along x contribute to the tearing, and
-  how much of its later growth is due to the anisotropy (test 3); why `T_e` at the
-  centre rises with a guide field (test 1).
+- **Physics left open:** what the ion streams along x contribute to the tearing, how
+  much of its later growth is due to the anisotropy, and why a guide field weakens it so
+  much (test 3); why `T_e` at the centre rises with a guide field (test 1).
 - **Not tested:** GPU builds, load balancing, and 3D runs (only the window shift was
   tested in 3D).
 
