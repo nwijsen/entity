@@ -154,6 +154,35 @@ shock.
   to dx1 in 2D` (the phase C run on LUMI after 78 shifts, on the last of 8
   ranks of 300 cells; one rank lasts longer). The piston is placed from exact
   cell counts, so it was never affected.
+- **First column of a new slab.** The field reset of a new slab starts half a
+  cell inside it. It used to start on the cell edge, which single precision
+  can round down to the cell before (`ExtentToRange` takes every cell the
+  extent touches). The reset then also covered a column that already held
+  plasma, and the `E_x` lost there stayed behind as a charge error. How often
+  depended on the box and on the number of ranks (share of the shifts up to
+  20/`Omega_ci`):
+
+  | box [`d_e`] / cells | S3 (shifts of 3 cells) | zigzag, S1, S2 (2 cells) |
+  | --- | --- | --- |
+  | 400 / 4000 and 300 / 3000 (the window inputs) | never | 11-15% on one rank, all on more |
+  | 480 / 2400 (phase C: S3 on 8 ranks) | 7% on 5-40 ranks, never on one | 19% on one rank, 93% on more |
+  | 225 / 1125 (S3 window tests below, one rank) | 17% (65 of 373) | - |
+
+  (Counted with a copy of the single-precision arithmetic. With the fix it finds
+  none, in these and in 4000 other boxes.)
+
+  The runs described here and in `RESOLUTION.md` were made before this fix.
+  Its checks, on one thread with S3 shapes:
+
+  - Where it never happened, the output is the same as before, bit for bit:
+    400 `d_e` / 4000 cells in 1D over 111 shifts, and 150 `d_e` / 1200 x 8 cells
+    in 2D over 106 shifts (3.6 million values).
+  - In a box of 60 `d_e` / 300 cells from x = 100, where it happened at each of
+    the 71 shifts, the particle number is exact as before, and the Gauss
+    residual of the plasma that came in with the slabs falls from 0.018 to
+    0.010 `n_e0` rms (thermal charge fluctuation: 0.019). In the column that was
+    reset by mistake it falls from 0.026 to 0.0045 `n_e0`. The rest comes from
+    the `x_max` edge itself (see the S3 test below).
 
 ### Test (1D, local, same physics as the 1D test above)
 

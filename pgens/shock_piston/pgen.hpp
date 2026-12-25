@@ -534,13 +534,16 @@ namespace user {
       const auto x_edge  = domain.mesh.extent(in::x1).second;
       const auto slab_dx = static_cast<real_t>(window_shift) * dx0;
 
-      // new slab: upstream fields
+      // new slab: upstream fields. ExtentToRange takes every cell the extent
+      // touches: start half a cell inside the slab, so that round-off in
+      // x_edge cannot add a column that already holds plasma (its E_x would
+      // be reset, leaving a charge behind)
       if (at_xmax) {
         boundaries_t<real_t> slab;
         boundaries_t<bool>   incl_ghosts;
         for (auto d { 0u }; d < static_cast<unsigned int>(M::Dim); ++d) {
           if (d == 0) {
-            slab.emplace_back(x_edge - slab_dx, x_edge);
+            slab.emplace_back(x_edge - slab_dx + HALF * dx0, x_edge);
             incl_ghosts.emplace_back(false, true);
           } else {
             slab.push_back(Range::All);
