@@ -1,0 +1,112 @@
+# STEP 1 TEST: S3 + 2 passes, ppc0 = 256 (ppc scan)
+# Generated from phaseC_s3_c5_window_bphi90.toml: runtime 5/Omega_ci, fields every
+# 25/omega_pe (electron moments + B only), no particle output, no checkpoints.
+#
+# Phase C, in-plane variant: same as phaseC_s3_c5_window.toml but with B along y
+# (Btheta = 90, Bphi = 90), in the simulation plane, and a box twice as wide
+# (20 d_i) so modes with k along B and front ripples are not limited by L_y.
+# B in the plane allows heating along B (gamma = 5/3 instead of 2), so expect a
+# different compression than the Bphi = 0 run (RH: ~3.4 instead of ~2.7 at M_A ~ 7).
+# ~7.7e7 particles at t = 0, ~1.6e8 at the end: about 2x the Bphi = 0 run's cost.
+# Spectra in 240 spatial bins (2 d_e) for x-E phase space.
+#
+# Phase C: 2D piston-driven shock with the candidate production setup from
+# RESOLUTION.md: Esirkepov S3 shapes (build with -D deposit=esirkepov
+# -D shape_order=3), 2 filter passes, 5 cells per d_e. Same physics as run01
+# (LUMI, Dec 2026) so the ion-scale results can be compared directly:
+#
+#   m_i/m_e = 25, beta_i = beta_e = 1 (T_i = T_e), M_A = v_piston / v_A,i = 4.5,
+#   omega_pe / Omega_ce = 10, theta_Bn = 90 deg (here B in the plane: Bphi = 90).
+#
+# Box 96 x 20 d_i (moving window), runtime 20 / Omega_ci. At t = 20 / Omega_ci
+# the downstream is ~53 d_i long (v_sh - v_p = 0.053 c from run01), which leaves
+# ~40 d_i of upstream in front of the shock. ~8e4 steps, ~7.7e7 particles at t = 0,
+# ~1.6e8 at the end. 2400 cells along x = 8 ranks x 300 cells.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+#
+
+[simulation]
+  name    = "s1_s3f2_ppc256"
+  engine  = "srpic"
+  runtime = 1250.0         # [1/omega_pe] = 5 / Omega_ci (short test)
+
+  [simulation.domain]
+    # split along x only: required with MATCH at x_max in 2D (the layer damps
+    # the y-mean of E_y over the whole y extent)
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [2400, 500]                    # 5 cells per d_e
+  extent     = [[0.0, 480.0], [-50.0, 50.0]]  # [d_e] = 96 x 20 d_i (initial position)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 256.0
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 2e8
+
+  [[particles.species]]
+    label    = "i+"
+    mass     = 25.0
+    charge   = 1.0
+    maxnpart = 2e8
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 90.0
+  Bphi              = 90.0   # B along y, in the simulation plane
+  moving_window     = true
+  window_lag        = 6      # N_GHOSTS + 1 + current_filters
+
+[output]
+  format        = "BPFile"
+  interval_time = 25.0       # dense, for the electron parcel test
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "Vi_1", "Tij_1"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable = false
+    stride = 50               # every 50th particle (denser, to see the reflected-ion foot)
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [240, 1, 1]   # 2 d_e bins along x
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1e6
+  keep          = 2
