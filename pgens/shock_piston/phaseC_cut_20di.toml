@@ -1,0 +1,105 @@
+# Downstream cut to 20 d_i.
+#
+# One of four runs that test the downstream cut in 2D with B in the plane, up to
+# 40 / Omega_ci: phaseC_cut_full, phaseC_cut_full_seed1, phaseC_cut_20di and
+# phaseC_cut_30di. Physics, resolution and build are those of
+# phaseC_s3_c5_window_bphi90.toml (-D deposit=esirkepov -D shape_order=3).
+# README.md, "Runs for LUMI", has the sizes, the cost and how to compare them.
+#
+# Box 54.4 x 20 d_i (moving window): at most 22 d_i of downstream and ~32 d_i of
+# upstream, the MATCH layer (4 d_i) included, as much as the full run has at the
+# end. First cut at ~10 / Omega_ci, then one per 1 / Omega_ci.
+# 1360 cells along x = 8 ranks x 170 cells; ~4.4e7 particles at t = 0, ~8.1e7 at the end.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+#
+
+[simulation]
+  name    = "phaseC_cut_20di"
+  engine  = "srpic"
+  runtime = 10000.0         # [1/omega_pe] = 40 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: required with MATCH at x_max in 2D (the layer damps
+    # the y-mean of E_y over the whole y extent)
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [1360, 500]                    # 5 cells per d_e
+  extent     = [[0.0, 272.0], [-50.0, 50.0]]  # [d_e] = 54.4 x 20 d_i (initial position)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2       # S3 needs only 2 passes (filter width ~0.33 d_e at 5 cells/d_e)
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 4e7          # per MPI rank: 2.7e6 at t = 0, x5 for the downstream (3-5 n0) + margin
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 4e7
+    n_payloads_real = 1       # time of an ion's last reflection off the wall (0: none)
+    tracking        = true    # numbers the ions: every output has the same ones
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 90.0
+  Bphi              = 90.0   # B along y, in the simulation plane
+  moving_window     = true
+  downstream_length = 100.0  # = 20 d_i, the downstream that is kept
+  cut_margin        = 10.0   # = 2 d_i, cut whenever it is this much longer
+  window_lag        = 6      # [cells] = N_GHOSTS (3 for S3) + 1 + current_filters (the default)
+
+[output]
+  format   = "BPFile"
+  interval = 1964           # 0.5 / Omega_ci, in steps: a restarted run keeps the output times of the others
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable  = true
+    species = [2]             # ions only
+    stride  = 50              # every 50th ion
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [136, 1, 1]   # 2 d_e bins along x
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2

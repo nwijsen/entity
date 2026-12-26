@@ -75,7 +75,7 @@ With `setup.moving_window = true`, the box moves with the piston.
 
 By itself the window does not discard shocked plasma: the piston drives the
 shock, so the whole downstream between the two stays in the box, unless
-`setup.downstream_length` cuts it (1D so far, see
+`setup.downstream_length` cuts it (see
 [Cutting the downstream](#cutting-the-downstream)).
 
 ### Details
@@ -391,19 +391,24 @@ never crossed the layer.
 
 ## Cutting the downstream
 
-The downstream grows by 2.5 `d_i` per `1/Omega_ci` in the runs below, so it
-soon fills most of the box. With `setup.downstream_length` the run keeps only
-that much of it (1D so far, with the moving window; `shock_piston_cut.toml`):
+The downstream grows by 2.5 `d_i` per `1/Omega_ci` in the 1D runs below (2.0 in
+2D with `B` in the plane), so it soon fills most of the box. With
+`setup.downstream_length` the run keeps only that much of it (1D and 2D, with the
+moving window; `shock_piston_cut.toml`):
 
 | `[setup]` | |
 | --- | --- |
 | `downstream_length` | [`d_e`] downstream to keep behind the front; leave it out to keep all of it |
 | `cut_margin` | [`d_e`] required with it: cut once the downstream is this much longer, and by this much (rounded to whole window shifts, at least two) |
-| `cut_particles` | what particles do at the new wall: `"wall"` (default), they reflect. An open boundary with a thermal bath (`"bath"`) is not implemented (see [Longer runs](#longer-runs-1d-60omega_ci)) |
+| `cut_particles` | what particles do at the new wall: `"wall"`, they reflect (the default, and the only choice so far) |
+
+**20 `d_i` with a margin of 2 `d_i` (`100.0` and `10.0`) is validated only for one
+shock, in 1D**: see "What to use" under [Longer runs](#longer-runs-1d-60omega_ci).
 
 Write both lengths with a decimal point (entity stops at `100`). The box must
 hold `downstream_length + cut_margin`, a few tens of `d_e` of upstream and the
-MATCH layer; the pgen only checks that the downstream fits.
+MATCH layer; the pgen only checks that the downstream fits. In 2D `y` must be
+periodic and not split between MPI ranks.
 
 At a cut the piston jumps ahead by `cut_margin`, and the box with it. The plasma
 it jumps over is removed. From then on the piston is a wall inside the
@@ -411,11 +416,11 @@ downstream, which moves on at `piston_velocity`, the mean velocity of the
 downstream. Every cut prints a line. The parts are in `downstream_cut.hpp`; only
 `"wall"` itself is particular to what the particles do there.
 
-- **When.** The front is the last place where `n_i`, averaged over 5 `d_e`, is
-  above twice the upstream density. The pgen stops with an error where that
-  cannot work: `Btheta` outside 45 to 135 (ions reflected along `B` would pass
-  for the shock), or a shock that compresses less than twofold (piston slower
-  than 1.5-1.7 `v_A` at `beta = 2`; it stops once the piston has moved
+- **When.** The front is the last place where `n_i`, averaged over 5 `d_e` (and
+  over `y`), is above twice the upstream density. The pgen stops with an error
+  where that cannot work: `Btheta` outside 45 to 135 (ions reflected along `B`
+  would pass for the shock), or a shock that compresses less than twofold (piston
+  slower than 1.5-1.7 `v_A` at `beta = 2`; it stops once the piston has moved
   `downstream_length + cut_margin`).
 - **Charge.** The plasma that is removed is not exactly neutral. The field of its
   charge is taken out of `E_x` with it, computed with the particle shape and the
@@ -424,27 +429,52 @@ downstream. Every cut prints a line. The parts are in `downstream_cut.hpp`; only
   needed. Behind a wall inside the downstream the field must stay, or the
   downstream would expand into the gap. The pgen holds `E_t = -v x B_t` there,
   with the `B_t` just ahead of the wall (a perfect conductor that moves along);
-  `B_t` behind the wall then stays what it was.
+  in 1D `B_t` behind the wall then stays what it was.
+- **Fields that vary along `y`** (2D). Each row of cells along `x` gets its own
+  `E_t`, from a straight line through `B_t` in the five cells ahead of the wall.
+  (1D takes their mean. In 2D that would let structure along `y` slip through the
+  wall, see the tests.) `E_y` behind the wall then varies along `y`: `E_x` takes up
+  the change, so that Gauss's law holds at every node, and `B_z` is held too, which
+  that `E_x` would make drift. `B_x` and `B_y` change by `curl E` only, which keeps
+  `div B`, and field lines that cross the wall move along with it.
+- **Waves.** The cut itself leaves the fields and the plasma ahead of the wall as
+  they are. The wall sends out waves because it moves at `v_p`, while the plasma
+  there may not: `dB / B` is about `(V_x - v_p) / c_fast`. In 2D, what it does to
+  structure of wavelength `L` along `y` fades within about `L / 2 pi`, if that
+  structure changes slowly (slower than `2 pi c_fast / L`, 1.4 `Omega_ci` for
+  20 `d_i`). Two kinds of waves can reach the front: those that are uniform along
+  `y`, and fast waves that hit the wall at an angle and are reflected.
+- **Layer at the wall** (2D). Where `B_z` varies along `y`, the plasma carries a
+  current along `x`. A wall that reflects every particle stops it, so charge builds
+  up next to the wall. In the test shock below, `E_x` there is 0.4-1.1 `B_0` (rms
+  along `y`), and the electrons in the first `d_e` get up to 17% hotter than in the
+  run without cuts. This does not grow (followed for 270/`omega_pe` after a cut; the
+  runs for LUMI cut every 250), and the next cut removes it. 2 `d_e` ahead of the
+  wall `E_x` is as without cuts (0.12 `B_0`).
 - **Restarts** work: the position of the box tells how much has been cut. At a
   restart `downstream_length` can be changed (keep `cut_margin`), and cutting can
-  start (for both keys see "Restarts" under [Details](#details)), with one cut
-  per window shift until the downstream is short enough. It cannot be switched
-  off again. A restart in the same folder overwrites `<name>.info` with the lines
-  of the cuts, which `downstream_cut.py` needs: copy those from before the
-  checkpoint back in (they are also in the screen output).
+  start, with one cut per window shift until the downstream is short enough. Both
+  need the new values in the checkpoint's `meta-*.toml`: in the input file alone
+  they are ignored, without a message (see "Restarts" under [Details](#details)).
+  Cutting cannot be switched off again. A restart in the same folder overwrites
+  `<name>.info` with the lines of the cuts, which `downstream_cut.py` needs: copy
+  those from before the checkpoint back in (they are also in the screen output).
 - **Ions that have been at the wall.** With `n_payloads_real = 1` a particle
   carries the time of its last reflection off the piston or wall (0: none).
 
 `downstream_cut.py` checks such runs (`check`) and compares them with the same
-run without cuts (`compare`). Both need all particles (`stride = 1`), written
-together with the fields; `compare` also needs `n_payloads_real = 1` and
-`tracking = true` for the ions of every run.
+run without cuts (`compare`). `check` needs all particles (`stride = 1`), written
+together with the fields, and in 2D `output.debug.as_is = true`. `compare` needs
+`n_payloads_real = 1` and `tracking = true` for the ions of every run. A stride is
+fine: with tracking every output has the same ions. It uses the output times that
+all runs have. So give the output interval in steps (`interval`): with
+`interval_time` a restarted run writes at other times.
 
 ### Tests
 
-1D, S3 with 2 filter passes and 5 cells/`d_e`, unless noted. The controls, the
-drifting plasma (3 cells/`d_e`) and the bit-identical restarts used a test build
-with extra switches, which is not in the repository.
+S3 with 2 filter passes. The controls, the drifting plasma and the bit-identical
+restarts used a test build with extra switches, which is not in the repository.
+1D, with 5 cells/`d_e` (drifting plasma: 3), unless noted:
 
 | test | result | control |
 | --- | --- | --- |
@@ -459,6 +489,30 @@ with extra switches, which is not in the repository.
 The bit-identical restarts (one thread per rank) needed the time in the
 checkpoint's `meta-*.toml` in full precision, where entity writes 6 decimals, and
 the same random numbers. An ordinary restart differs at noise level.
+
+2D, `B` in the plane, 3 cells/`d_e`:
+
+| test | result | control |
+| --- | --- | --- |
+| shock (0.09 `c`, box 24 x 8 `d_i`, 5 `d_i` kept), 6 cuts: largest change of the residual of Gauss's law; of `div B` | 1.2e-5 `n_e0`; 7.0e-5 `B_0/d_e` (without cuts 1.2e-5; 7.9e-5) | |
+| fast shock (0.3 `c`), 5 cuts: the same | 2.9e-6 `n_e0`; 2.3e-5 `B_0/d_e` | 0.38 `n_e0` if the field of the removed charge stays in `E_x`; 0.36 if `E_x` does not take up the change of `E_y` |
+| both: `B_t` behind the wall over `B_t` just ahead of it | 1.01 (0.88 to 1.11); 1.04 (0.88 to 1.16) | fast shock: 0.64 (0.34 to 1.05) without the held fields; 1.06 (0.69 to 1.49) if `B_z` is not held |
+| both: particle number; particles behind the wall | exact; none | |
+| uniform plasma moving with the wall in a field that varies along `y`, 3 cuts: change of that field in the first 0.5 `d_e` ahead of the wall | -1% (noise 1) | -20% with the mean of the five cells; -63% with one `E_t` for all rows; -74% without the held field |
+| the same with 5 cells/`d_e` | -1% (noise 2) | -16% with the mean of the five cells |
+| restart before, at, just after and between cuts | bit-identical | |
+| 4 MPI ranks, cuts longer than a rank: Gauss's law, `div B` | as on one; restarts bit-identical | |
+| no cuts configured (1D and 2D); 1D with cuts | bit-identical to the code before | |
+
+The field that varies along `y` is `B_0` plus a part that falls off as
+`exp(-k x)`, with a wavelength `2 pi / k` of 24 `d_e` and an amplitude at the wall
+of 0.6 falling to 0.2 `B_0`. It has no curl, so plasma at rest in it is an exact
+equilibrium, and any change is an error.
+
+`div B` is not zero in two places, with and without cuts: where new slabs came in
+at `x_max`, as the MATCH layer damps `B_x` there (0.002-0.009 `B_0/d_e` rms), and in
+the first cell at `x_min`, where the CONDUCTOR boundary sets `B_x = 0`. There is no
+plasma there, and that cell leaves the box with the next shift.
 
 ### Comparison with the full downstream (1D, 30/`Omega_ci`)
 
@@ -553,16 +607,89 @@ its own random numbers. Differences to the run without cuts over
   that.
 - **What to use.** `downstream_length = 100.0` and `cut_margin = 10.0`, as in the
   shipped input: at 60/`Omega_ci` a fifth of the particles of the run without
-  cuts. They may not suit other parameters: compare again with a run without cuts,
-  for longer than 40/`Omega_ci`.
-- **2D** (cuts not implemented). With `B` in the plane the train fades quickly:
-  15-20 `d_i` behind the front `V_x`, averaged along `y`, is off by 3% rms, against
-  13% in 1D (`phaseC_s3_c5_window_bphi90.toml`, 15-20/`Omega_ci`). The wall should
-  disturb the shock much less there. With `B` out of the plane the train is as
-  strong as in 1D.
-- **A thermal bath** is not needed for returning ions: there are none. It would
-  probably not remove the disturbance either, as long as the field lines at the
-  boundary move at `v_p` (not tested).
+  cuts. **20 `d_i` is validated only for this shock in 1D**, and even here not
+  for the most energetic ions: near the front there are 12 / 17% more ions above
+  6 `E_p` than without cuts (noise 9%), and 2.5 / 3.1% more above 3 `E_p` (noise
+  0.1%). For other parameters, and in 2D, compare again with a run without cuts,
+  and for long enough: what the wall does at 30 `d_i` shows only after
+  30/`Omega_ci`.
+- **A thermal bath** at the cut (an open boundary) is not needed for returning
+  ions, as there are none in 1D. It would probably not remove the disturbance
+  either, as long as the field lines at the boundary move at `v_p` (not tested).
+
+### Runs for LUMI (2D, `B` in the plane, 40/`Omega_ci`)
+
+Four inputs measure what a cut does in 2D: the shock of
+`phaseC_s3_c5_window_bphi90.toml` with the full downstream (twice, the second time
+with other random numbers), and with 20 and 30 `d_i` kept. Not run yet, and the cut
+has not been tested on GPUs. Build with `-D deposit=esirkepov -D shape_order=3`: the
+pgen does not check that.
+
+Run `gpu_test.toml` first, with the same build: a small fast shock (180 x 24 cells, `B`
+in the plane) that cuts its downstream five times.
+
+```bash
+/path/to/build/src/entity.xc -input gpu_test.toml
+python /path/to/entity/pgens/shock_piston/downstream_cut.py check gpu_test
+```
+
+On one CPU thread this takes a minute, and `check` prints for the time after the first
+cut: the residual of Gauss's law changes by at most 3.6e-6 `n_e0` and `div B` by at
+most 1.8e-5 `B_0/d_e`, the particle number is exact, no particles are behind the wall,
+and `B_t` behind the wall is 1.04 (0.88 to 1.16) times that ahead of it. (Before the
+first cut Gauss's law changes by up to 9e-4 `n_e0`, while the piston is still at the edge
+of the box.) Expect about the same on a GPU, up to round-off. For comparison: without a
+part of the cut it was 0.4 `n_e0`, or a `B_t` ratio of 0.64 (the controls under
+[Tests](#tests)).
+
+With `B` in the plane the wall should disturb the shock less than in 1D: the train
+of waves fades quickly, and 15-20 `d_i` behind the front `V_x`, averaged along `y`,
+is off by 3% rms, against 13% in 1D (15-20/`Omega_ci`). It also varies along `y`
+there, by 4-10%. (With `B` out of the plane the train is as strong as in 1D.) But
+the ions from the wall have to be counted again. `B_x` is 6-19% of `abs(B)` there,
+and up to 40% at 30 `d_i`, close to the original piston. So field lines cross the
+wall, and ions can follow them back towards the front.
+
+| `phaseC_cut_*.toml` | `full`, `full_seed1` | `20di` | `30di` |
+| --- | --- | --- | --- |
+| box [`d_i`] | 112 x 20 | 54.4 x 20 | 64 x 20 |
+| cells; along `x` per rank (8 ranks) | 2800 x 500; 350 | 1360 x 500; 170 | 1600 x 500; 200 |
+| particles at the start; at the end | 9.0e7; 2.3e8 | 4.4e7; 8.1e7 | 5.1e7; 1.1e8 |
+| downstream; upstream at the end [`d_i`] | 81; 31 | 20-22; 32 | 30-32; 32 |
+| first cut; the wall can act on the front from about [1/`Omega_ci`] | | 10; 18 | 15; 27 |
+| time on one node (8 GPUs) [h] | 3.2 each | 1.8 | 2.1 |
+| output [GB] | 18 each | 9 | 10 |
+
+Together that is about 10.3 node-hours. LUMI bills a node-hour as 4 GPU-hours,
+which makes 41. Checkpoints need disk space on top: about 14 GB each at the end of
+a full run, two kept.
+
+- **Box.** The front moves away from the piston at 0.0395 `c` (last 6/`Omega_ci`
+  of the phase C run), which makes the full downstream 81 `d_i` long at the end.
+  All boxes then have the same upstream left, of which the MATCH layer takes
+  4 `d_i`. Ions reflected at the shock run at most 3 `d_i` ahead of it.
+- **Time.** 157,000 steps of 10 ms plus 1.8 ns per particle on the busiest rank, a
+  fit to the log of the phase C run (62 ms per step at its end).
+- **Ions.** Every 50th ion is written every 0.5/`Omega_ci`, always the same ones
+  (`tracking = true`), with the time of its last reflection off the wall
+  (`n_payloads_real = 1`). In the phase C run an output has 7000-8200 of them above
+  3 `E_p` and 300-620 above 6 `E_p` within 5 `d_i` of the front.
+- **Limit.** With 30 `d_i` the wall can act on the front in the last third of the
+  run only, so this run says less than the one with 20 `d_i`.
+
+Compare them where the output is:
+
+```bash
+S=/path/to/entity/pgens/shock_piston
+python $S/downstream_cut.py compare phaseC_cut_full phaseC_cut_20di phaseC_cut_30di \
+    --twin phaseC_cut_full_seed1 --out figures_cut2d
+```
+
+This prints the ions above 3 and 6 `E_p` within 5 `d_i` of the front against the
+full run, with the second seed as the noise. It also counts the followed ions that
+hit the wall, how many of them come back to within 5, 3 and 0 `d_i` of the front,
+and their share of the ions above 3 and 6 `E_p` there. Look at `n_i`, `T_i` and
+`T_e` in the first `d_i` ahead of the wall as well (the layer described above).
 
 ## Units and conventions
 
@@ -607,6 +734,8 @@ change.
 | `shock_piston_cut.toml` | 1D, moving window, only the last 20 `d_i` of the downstream, 60 `d_i`, 30/`Omega_ci` |
 | `shock_piston_2d.toml` | 2D, 140 x 10 `d_i`, 15/`Omega_ci`, about 2e8 particles, MPI split along x |
 | `shock_piston_2d_window.toml` | 2D, moving window, 60 x 10 `d_i`, 15/`Omega_ci`, 1e8 particles growing to 2e8 |
+| `phaseC_cut_*.toml`    | 2D, `B` in the plane, full or cut downstream, 40/`Omega_ci` (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
+| `gpu_test.toml`        | 2D, `B` in the plane, 12 x 1.6 `d_i`, a fast shock with five cuts: a quick first test on a GPU (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
 
 In 2D, `Bphi = 0` puts B along z, out of the simulation plane, which compares
 directly with 1D. `Bphi = 90` puts B in the plane, along y.
@@ -616,6 +745,9 @@ The shock in `shock_piston_2d_window.toml` reaches plasma that came in through
 `shock_piston_cut.toml` at about 8 of 30. From then on, the electrons behind it
 may run up to ~1.6% hot in 2D and ~1% in 1D (see the tests under
 [Moving window](#moving-window)).
+
+`setup.seed` (an integer, default 0) gives other random numbers: the same run with
+another particle noise. (Not with load balancing.)
 
 `setup.piston = false` switches the piston off (`piston_velocity` is then not
 needed), leaving a uniform plasma at rest. With periodic boundaries this is the

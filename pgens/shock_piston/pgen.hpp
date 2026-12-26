@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
 
@@ -55,7 +56,7 @@
  * - Without cuts (below) the window position is a function of time only, so
  *   restarts work.
  *
- * Cutting the downstream (setup.downstream_length, 1D only, needs the window):
+ * Cutting the downstream (setup.downstream_length, 1D and 2D, needs the window):
  * the box then holds a downstream of that length instead of all of it.
  * - Whenever the downstream is longer than downstream_length + cut_margin, the
  *   piston jumps ahead by cut_margin, and the box with it. The plasma it jumps
@@ -66,6 +67,9 @@
  *
  * setup.piston = false: no piston, a uniform plasma at rest (with periodic x
  * boundaries, the numerical-heating test of RESOLUTION.md).
+ *
+ * setup.seed: another number (default 0) gives other random numbers, i.e. the
+ * same run with another particle noise.
  *
  * Conventions: species 1 are electrons and species 2 ions (exactly two);
  * temperature = kT_e / (m_e c^2) and temperature_ratio = T_i / T_e;
@@ -297,9 +301,17 @@ namespace user {
                      "shock_piston: setup.cut_margin and setup.cut_particles need "
                      "setup.downstream_length",
                      HERE);
-      raise::ErrorIf(cuts and D != Dim::_1D,
-                     "shock_piston: setup.downstream_length is 1D only so far",
+      raise::ErrorIf(cuts and D == Dim::_3D,
+                     "shock_piston: setup.downstream_length is for 1D and 2D",
                      HERE);
+      if constexpr (D == Dim::_2D) {
+        raise::ErrorIf(
+          cuts and (metadomain.mesh().flds_bc()[1].first != FldsBC::PERIODIC or
+                    metadomain.ndomains_per_dim()[1] > 1),
+          "shock_piston: in 2D setup.downstream_length needs a periodic y and a "
+          "domain split along x only (decomposition = [-1, 1])",
+          HERE);
+      }
       raise::ErrorIf(cuts and not moving_window,
                      "shock_piston: setup.downstream_length needs the moving "
                      "window",
@@ -322,6 +334,21 @@ namespace user {
                      "shock_piston: setup.downstream_length needs a "
                      "quasi-perpendicular field (setup.Btheta from 45 to 135)",
                      HERE);
+      const auto seed = params.template get<int>("setup.seed", 0);
+      if (seed != 0) {
+        // a restart after load balancing builds new domains, with the default seed
+        raise::ErrorIf(
+          params.template get<bool>("simulation.domain.load_balance.enable"),
+          "shock_piston: setup.seed does not work with load balancing",
+          HERE);
+        // upper half of the seed: the lower half tells the domains apart
+        metadomain.runOnLocalDomains([seed](auto& domain) {
+          domain.random_pool() = random_number_pool_t {
+            constant::RandomSeed + (static_cast<std::uint64_t>(seed) << 32) +
+            static_cast<std::uint64_t>(domain.index())
+          };
+        });
+      }
     }
 
     // Default refresh band: 4 window shifts, or more if electrons at 3 times
@@ -572,7 +599,8 @@ namespace user {
       const auto front    = FindFront<S, M>(
         domain,
         n_cells,
-        HALF * params.template get<real_t>("particles.ppc0"),
+        HALF * params.template get<real_t>("particles.ppc0") *
+          static_cast<real_t>(metadomain.mesh().n_active(in::x2)),
         static_cast<int>(2.5 * std::sqrt(2.0) *
                          params.template get<real_t>("scales.skindepth0") / dx));
       const auto x_wall = PistonTravel(time_end) / dx -
@@ -744,7 +772,7 @@ namespace user {
                        "in a single step",
                        HERE);
         auto n_shifts { 1 };
-        if constexpr (D == Dim::_1D) {
+        if constexpr (D != Dim::_3D) {
           if (cut_step > 0 and CutDownstream(domain, time)) {
             n_shifts += cut_step / window_shift;
           }
@@ -753,7 +781,7 @@ namespace user {
           ShiftWindow(domain);
         }
       }
-      if constexpr (D == Dim::_1D) {
+      if constexpr (D != Dim::_3D) {
         if (CutCells(time_end) > 0) {
           HoldFieldsBehind<S, M>(domain,
                                  PistonTravel(time_end) / static_cast<double>(dx0) -
