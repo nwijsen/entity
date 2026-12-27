@@ -1,0 +1,107 @@
+# 2D shock with theta_Bn = 15 deg, B in the simulation plane, in the same window as
+# phaseC_s3_c5_window_th30.toml.
+#
+# Physics, resolution and build are those of phaseC_s3_c5_window_bphi90.toml (build with
+# -D deposit=esirkepov -D shape_order=3), up to 30 / Omega_ci and with the ions tracked.
+# README.md, "Oblique and quasi-parallel shocks", has the 1D tests behind the length of
+# the window, and the cost.
+#
+# Box 200 x 20 d_i (moving window). At the end the shock is ~46 d_i ahead of the piston
+# (from 1D), which leaves ~154 d_i of upstream, the MATCH layer (4 d_i) included. In 1D
+# the first ions are then 111-118 d_i ahead of the shock; in 2D all but a few should stay
+# within ~140.
+# 5000 cells along x = 8 ranks x 625 cells; 1.6e8 particles at t = 0, ~2.7e8 at the end.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+#
+
+[simulation]
+  name    = "phaseC_s3_c5_window_th15"
+  engine  = "srpic"
+  runtime = 7500.0          # [1/omega_pe] = 30 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: required with MATCH at x_max in 2D (the layer damps
+    # the y-mean of E_y over the whole y extent)
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [5000, 500]                     # 5 cells per d_e
+  extent     = [[0.0, 1000.0], [-50.0, 50.0]]  # [d_e] = 200 x 20 d_i (initial position)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2       # S3 needs only 2 passes (filter width ~0.33 d_e at 5 cells/d_e)
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 6e7          # per MPI rank: 1e7 at t = 0, 4.3e7 in the first rank at the end (from 1D)
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 6e7
+    n_payloads_real = 1       # time of an ion's last reflection off the piston (0: none, or stopped at x_max since)
+    tracking        = true    # numbers the ions: every output has the same ones
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 15.0
+  Bphi              = 90.0   # B in the simulation plane
+  moving_window     = true
+  # few ions should get to x_max: the lines "stopped ions" in <name>.info tell how many
+  # (1% of the inflow is 480 pairs per line)
+  compensate_stopped_ions = true
+
+[output]
+  format   = "BPFile"
+  interval = 1964           # 0.5 / Omega_ci, in steps: a restarted run keeps the output times
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable   = true
+    species  = [2]            # ions only
+    stride   = 50             # every 50th ion
+    interval = 982            # 0.25 / Omega_ci: acceleration.py follows the ions from output to output
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [500, 1, 1]   # 2 d_e bins along x
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2

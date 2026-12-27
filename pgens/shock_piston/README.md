@@ -865,38 +865,50 @@ S3 with 2 filter passes, on CPUs only.
 
 ### Runs for LUMI, oblique (2D, 30/`Omega_ci`)
 
-`phaseC_s3_c5_window_th30.toml` and `phaseC_s3_c5_window_th60.toml` are the shock of
-`phaseC_s3_c5_window_bphi90.toml` at `theta_Bn` = 30 and 60: `B` in the plane, full
-downstream, ions tracked. Not run yet, and `compensate_stopped_ions`, which both turn on,
-has not been tested on GPUs. Build with `-D deposit=esirkepov -D shape_order=3`: the pgen
-does not check that.
+`phaseC_s3_c5_window_th15.toml`, `phaseC_s3_c5_window_th30.toml` and
+`phaseC_s3_c5_window_th60.toml` are the shock of `phaseC_s3_c5_window_bphi90.toml` at
+`theta_Bn` = 15, 30 and 60: `B` in the plane, full downstream, ions tracked.
+`phaseC_s3_c5_window_th30_ly40.toml` is the shock at 30 deg in a box twice as high. Not
+run yet, and `compensate_stopped_ions`, which all of them turn on, has not been tested on
+GPUs. Build with `-D deposit=esirkepov -D shape_order=3`: the pgen does not check that.
 
-| `phaseC_s3_c5_window_*.toml` | `th30` | `th60` |
-| --- | --- | --- |
-| box [`d_i`] | 200 x 20 | 200 x 20 |
-| cells; along `x` per rank (8 ranks) | 5000 x 500; 625 | 5000 x 500; 625 |
-| particles at the start; at the end | 1.6e8; 2.7e8 | 1.6e8; 2.7e8 |
-| downstream; upstream at the end [`d_i`] | 50; 150 | 60; 140 |
-| ions in the fullest rank at the end (`maxnpart` = 6e7) | 4.3e7 | 3.7e7 |
-| time on one node (8 GPUs) [h] | 4.0 | 3.7 |
-| output [GB] | 27 | 27 |
+| `phaseC_s3_c5_window_*.toml` | `th15` | `th30` | `th60` | `th30_ly40` |
+| --- | --- | --- | --- | --- |
+| box [`d_i`] | 200 x 20 | 200 x 20 | 200 x 20 | 200 x 40 |
+| cells (625 along `x` per rank, 8 ranks) | 5000 x 500 | 5000 x 500 | 5000 x 500 | 5000 x 1000 |
+| particles at the start; at the end | 1.6e8; 2.7e8 | 1.6e8; 2.7e8 | 1.6e8; 2.7e8 | 3.2e8; 5.4e8 |
+| downstream; upstream at the end [`d_i`] | 46; 154 | 50; 150 | 60; 140 | 50; 150 |
+| ions in the fullest rank at the end; `maxnpart` | 4.3e7; 6e7 | 4.3e7; 6e7 | 3.7e7; 6e7 | 8.5e7; 1.2e8 |
+| time on one node (8 GPUs) [h] | 4.0 | 4.0 | 3.7 | 7.7 |
+| GPU-hours billed | 16 | 16 | 15 | 31 |
+| output [GB] | 27 | 27 | 27 | 54 |
+| one checkpoint at the end [GB] | 15 | 15 | 15 | 29 |
 
 - **Where the numbers come from.** Particles and lengths are those of the 1D runs. In 2D
-  the downstream should be about as long: with `gamma = 5/3` the jump conditions give 54
-  and 57 `d_i`. The time is for 118,000 steps of 10 ms plus 1.8 ns per particle on the
-  fullest rank, as above. Together that is 7.7 node-hours, which LUMI bills as 31
-  GPU-hours. A checkpoint takes about 15 GB at the end, two are kept.
-- **Length.** At 30 deg, 200 `d_i` is an estimate (see "2D" above). At 60 deg no ion runs
-  ahead in 1D, and 96 `d_i` was enough. The length here is that of the run at 30 deg, so
-  that the two can be compared and the 2D run can show whether that still holds.
-- **`compensate_stopped_ions` is on** in both. The lines "stopped ions" in `<name>.info`
-  tell how many ions the window has lost. A few pairs per line are no alarm: 1% of the
-  inflow is 480 pairs per line.
+  the downstream should be about as long: with `gamma = 5/3` the jump conditions give 53,
+  54 and 57 `d_i` at 15, 30 and 60 deg. Two checkpoints are kept, and there are three
+  while a new one is written.
+- **Time.** 118,000 steps of 10 ms plus 1.8 ns per particle on the fullest rank, as above.
+  All four together are 78 GPU-hours. The fit goes up to 3e7 particles per rank; these
+  runs reach 7e7 to 9e7, the high box 1.7e8. Check it in the log: a step should take 163 ms
+  at the end of the run at 30 deg, and 317 ms in the high box.
+- **Length.** At 15 and 30 deg, 200 `d_i` is an estimate (see "2D" above). At 60 deg no
+  ion runs ahead in 1D, and 96 `d_i` was enough. The length here is that of the other
+  runs, so that they can be compared and the 2D run can show whether that still holds.
+- **Height.** `th30_ly40` tests what the periodic 20 `d_i` do to the shock and to the
+  ions: only `y` and `maxnpart` differ from `th30`. `acceleration.py` compares the two if
+  it is given both; it counts ions per unit of height. The random numbers differ as well.
+  A second `th30` with `setup.seed = 1` would show how much that alone changes.
+- **`compensate_stopped_ions` is on** in all of them. The lines "stopped ions" in
+  `<name>.info` tell how many ions the window has lost. A few pairs per line are no
+  alarm: 1% of the inflow is 480 pairs per line (960 in the high box).
 - **Ions.** Every 50th ion, always the same ones, is written every 0.25/`Omega_ci`, twice
   as often as the fields and spectra (4.7 GB more per run). `acceleration.py` misses what
   happens between two outputs. With this interval that is 8-15% of the second times that
   an ion leaves the front upstream, in 1D at 30 and 15 deg; with ions every 0.5/`Omega_ci`
   it is 11-20%, and more of the energy gained behind the front seems to be gained at it.
+  The script keeps all ions of a run in memory: about 8 GB, 16 GB for the high box, and
+  20 GB if it is given both.
 
 ```bash
 python /path/to/entity/pgens/shock_piston/acceleration.py phaseC_s3_c5_window_th30
@@ -947,7 +959,7 @@ change.
 | `shock_piston_2d_window.toml` | 2D, moving window, 60 x 10 `d_i`, 15/`Omega_ci`, 1e8 particles growing to 2e8 |
 | `phaseC_cut_*.toml`    | 2D, `B` in the plane, full or cut downstream, 40/`Omega_ci` (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
 | `gpu_test.toml`        | 2D, `B` in the plane, 12 x 1.6 `d_i`, a fast shock with five cuts: a quick first test on a GPU (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
-| `phaseC_s3_c5_window_th30.toml`, `phaseC_s3_c5_window_th60.toml` | 2D, `B` in the plane, `theta_Bn` = 30 and 60, moving window, 200 x 20 `d_i`, 30/`Omega_ci` (see [Runs for LUMI, oblique](#runs-for-lumi-oblique-2d-30omega_ci)) |
+| `phaseC_s3_c5_window_th15.toml`, `phaseC_s3_c5_window_th30.toml`, `phaseC_s3_c5_window_th60.toml`, `phaseC_s3_c5_window_th30_ly40.toml` | 2D, `B` in the plane, `theta_Bn` = 15, 30 and 60, moving window, 200 x 20 `d_i` (at 30 deg also 200 x 40), 30/`Omega_ci` (see [Runs for LUMI, oblique](#runs-for-lumi-oblique-2d-30omega_ci)) |
 
 In 2D, `Bphi = 0` puts B along z, out of the simulation plane, which compares
 directly with 1D. `Bphi = 90` puts B in the plane, along y.
