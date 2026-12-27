@@ -1,0 +1,94 @@
+# Quick test of setup.compensate_stopped_ions, for a first run on a GPU: the shock of
+# phaseC_s3_c5_window_th30.toml (30 deg, 2D, B in the plane) on a coarser grid, in a
+# window so short (12 d_i) that its ions reach the band at x_max after 1.2 / Omega_ci.
+# One CPU thread needs about five minutes. Build as for the phaseC_*.toml inputs
+# (-D deposit=esirkepov -D shape_order=3), then check the output with
+#
+#   python downstream_cut.py check gpu_test_oblique
+#
+# README.md, "Runs for LUMI, oblique", has the values to expect.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "gpu_test_oblique"
+  engine  = "srpic"
+  runtime = 1000.0          # = 4 / Omega_ci
+
+  [simulation.domain]
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [180, 24]
+  extent     = [[0.0, 60.0], [-4.0, 4.0]]
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0
+
+[scales]
+  skindepth0 = 0.70710678
+  larmor0    = 10.0
+
+[algorithms]
+  current_filters = 2
+
+  [algorithms.timestep]
+    CFL = 0.45
+
+[particles]
+  ppc0 = 32.0
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 5e5
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 5e5
+    n_payloads_real = 1
+    tracking        = true
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  Btheta            = 30.0
+  Bphi              = 90.0
+  moving_window     = true
+  compensate_stopped_ions = true
+
+[output]
+  format        = "BPFile"
+  interval      = 500
+
+  [output.fields]
+    quantities = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+
+  [output.particles]
+    enable = true
+    stride = 1
+
+  [output.spectra]
+    enable = false
+
+  [output.debug]
+    as_is = true
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval = 3000
+  keep     = -1
