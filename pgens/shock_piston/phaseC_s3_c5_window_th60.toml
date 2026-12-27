@@ -86,9 +86,10 @@
     downsampling = [1, 1]
 
   [output.particles]
-    enable  = true
-    species = [2]             # ions only
-    stride  = 50              # every 50th ion
+    enable   = true
+    species  = [2]            # ions only
+    stride   = 50             # every 50th ion
+    interval = 982            # 0.25 / Omega_ci: acceleration.py follows the ions from output to output
 
   [output.spectra]
     enable           = true

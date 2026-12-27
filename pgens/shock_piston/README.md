@@ -879,7 +879,7 @@ does not check that.
 | downstream; upstream at the end [`d_i`] | 50; 150 | 60; 140 |
 | ions in the fullest rank at the end (`maxnpart` = 6e7) | 4.3e7 | 3.7e7 |
 | time on one node (8 GPUs) [h] | 4.0 | 3.7 |
-| output [GB] | 23 | 23 |
+| output [GB] | 27 | 27 |
 
 - **Where the numbers come from.** Particles and lengths are those of the 1D runs. In 2D
   the downstream should be about as long: with `gamma = 5/3` the jump conditions give 54
@@ -892,6 +892,15 @@ does not check that.
 - **`compensate_stopped_ions` is on** in both. The lines "stopped ions" in `<name>.info`
   tell how many ions the window has lost. A few pairs per line are no alarm: 1% of the
   inflow is 480 pairs per line.
+- **Ions.** Every 50th ion, always the same ones, is written every 0.25/`Omega_ci`, twice
+  as often as the fields and spectra (4.7 GB more per run). `acceleration.py` misses what
+  happens between two outputs. With this interval that is 8-15% of the second times that
+  an ion leaves the front upstream, in 1D at 30 and 15 deg; with ions every 0.5/`Omega_ci`
+  it is 11-20%, and more of the energy gained behind the front seems to be gained at it.
+
+```bash
+python /path/to/entity/pgens/shock_piston/acceleration.py phaseC_s3_c5_window_th30
+```
 
 ## Units and conventions
 
@@ -959,7 +968,9 @@ inputs, runs them and analyses them. `shock_compare.py` does the same for the
 phase B shock comparisons, and `window_check.py` checks a 1D moving-window run
 against the same shock in a fixed box (see [Moving window](#moving-window)).
 `downstream_cut.py` checks and compares runs with a cut downstream (see
-[Cutting the downstream](#cutting-the-downstream)).
+[Cutting the downstream](#cutting-the-downstream)). `acceleration.py` makes ion spectra
+and follows the ions by number: how often they cross the front, and where they gain
+their energy.
 `RESOLUTION.md` is the plan and the results of the resolution study (how
 coarse the grid can be with Esirkepov S2/S3 shapes).
 
