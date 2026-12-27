@@ -12,6 +12,9 @@ With `moving_window = true` the box follows the piston: the empty region
 behind the piston is dropped and fresh upstream plasma enters at `x_max` (see
 [Moving window](#moving-window)). With `downstream_length` it also drops the
 plasma far behind the shock (see [Cutting the downstream](#cutting-the-downstream)).
+At `theta_Bn` of 45 and less, ions that run ahead of the shock set how long the
+window has to be (see
+[Oblique and quasi-parallel shocks](#oblique-and-quasi-parallel-shocks)).
 
 | Boundary | Fields                          | Particles |
 | -------- | ------------------------------- | --------- |
@@ -111,6 +114,10 @@ shock, so the whole downstream between the two stays in the box, unless
     versions refreshed the whole layer at every shift (~30 times per parcel),
     or each particle once as it left; both disturbed the plasma (see the S3
     test below).
+  - Ions that run ahead of the shock (`theta_Bn` of 45 and less) reach the band
+    too. They become plasma at rest there, on top of the plasma that comes in:
+    `setup.compensate_stopped_ions` corrects for that (see
+    [Oblique and quasi-parallel shocks](#oblique-and-quasi-parallel-shocks)).
   - For `theta_Bn = 90`, `CONDUCTOR` at `x_max` also works and needs no
     refresh, but it reflects waves that run ahead of the shock.
   - Leaving `E_x` (and in 2D most of `E_y`, below) undamped applies to
@@ -457,10 +464,13 @@ downstream. Every cut prints a line. The parts are in `downstream_cut.hpp`; only
   need the new values in the checkpoint's `meta-*.toml`: in the input file alone
   they are ignored, without a message (see "Restarts" under [Details](#details)).
   Cutting cannot be switched off again. A restart in the same folder overwrites
-  `<name>.info` with the lines of the cuts, which `downstream_cut.py` needs: copy
-  those from before the checkpoint back in (they are also in the screen output).
+  `<name>.info` with the lines of the cuts and of the stopped ions, which
+  `downstream_cut.py` and `window_check.py` need: copy those from before the
+  checkpoint back in (they are also in the screen output).
 - **Ions that have been at the wall.** With `n_payloads_real = 1` a particle
-  carries the time of its last reflection off the piston or wall (0: none).
+  carries the time of its last reflection off the piston or wall (0: none). With
+  `compensate_stopped_ions` it is 0 again for an ion that has been stopped at `x_max`,
+  which is upstream plasma from then on. The number of the ion (`tracking`) stays.
 
 `downstream_cut.py` checks such runs (`check`) and compares them with the same
 run without cuts (`compare`). `check` needs all particles (`stride = 1`), written
@@ -691,6 +701,198 @@ hit the wall, how many of them come back to within 5, 3 and 0 `d_i` of the front
 and their share of the ions above 3 and 6 `E_p` there. Look at `n_i`, `T_i` and
 `T_e` in the first `d_i` ahead of the wall as well (the layer described above).
 
+## Oblique and quasi-parallel shocks
+
+At `theta_Bn` of 45 and less, ions reflected at the shock run ahead of it along `B`.
+The shock itself needs nothing new for that, but the ions get to `x_max`, and there a
+moving window changes the plasma that comes in. The numbers here are for the plasma of
+`phaseC_s3_c5_window_bphi90.toml` (`m_i/m_e = 25`, `beta` = 1 per species,
+`v_p = 4.5 v_A`, S3, 5 cells per `d_e`), in 1D with `ppc0 = 64` unless it says
+otherwise. The length of a window runs from the piston to `x_max` and includes the
+MATCH layer (4 `d_i`).
+
+| `theta_Bn` | first ion at the band of a 96 `d_i` window [1/`Omega_ci`] | window that loses no ion up to 30/`Omega_ci` [`d_i`] |
+| --- | --- | --- |
+| 60 | none up to 30 | 96 (tested) |
+| 45 | 18.5 | 170 (from a fixed box) |
+| 30 | 17.5-18 | 170 (tested) |
+| 15 | 14-15.5 | 170 (tested) |
+
+- **The shock is right** in a window of 96 `d_i` up to 30/`Omega_ci` at all these
+  angles: front speed, and density, field and temperatures behind the front are those
+  of a fixed box, at 60 and 45 within 1%, at 30 and 15 within the scatter between runs
+  with other random numbers. (Its standard deviation is 1% in density, 2-3% in `abs(B)`
+  and 2-5% in `T_i`; the largest difference between a window and a fixed box was 3%, 5%
+  and 9%.) After that the front meets the changed plasma.
+- **Longer runs** need a longer window, if no ion may be lost: between 20 and
+  30/`Omega_ci` it is 4-6 `d_i` more per 1/`Omega_ci` (5-7 with `ppc0 = 128`). No run
+  went further.
+- **More particles per cell** need a longer window: the ions ahead of the shock lose
+  energy to waves that they excite themselves, in part because of the particle noise.
+  With `ppc0 = 128` it takes 190 `d_i` up to 30/`Omega_ci`.
+- **2D.** The noise brakes the ions less than in 1D (2.2-2.6 times at the same `ppc0`,
+  one short run). For `ppc0 = 64` and 30/`Omega_ci` that makes 200 `d_i` for the first
+  ion of one row of cells. A 2D run has hundreds of rows, so a few ions will get further.
+  No 2D shock has been run that long at these angles.
+- **Cutting the downstream** is not possible below 45: ions reflected along `B` would
+  pass for the shock.
+
+### Ions stopped at `x_max`: `compensate_stopped_ions`
+
+In a shorter window the ions reach the refresh band, which gives them new upstream
+momenta. They stay there as plasma at rest, on top of the plasma of the slabs: 2-4%
+too much of it in a window of 96 `d_i` at 25-30/`Omega_ci`, and 7-8% in one of 64
+`d_i` at 20-25/`Omega_ci`. The shock runs into it later. With
+`setup.compensate_stopped_ions = true` (1D and 2D, default `false`), the next slab gets
+one electron-ion pair less for each of these ions.
+
+- **What counts** is an ion in the band or beyond it that moves ahead faster than the
+  piston, and faster than 5 ion thermal speeds. Slower ones do not get there, and
+  thermal ions do not count. The electrons need no count of their own, as they follow
+  the ions to keep the plasma neutral. Where no ion runs ahead, the switch changes
+  nothing.
+- **Where.** In 2D the count is kept for each row of cells along `x`, and the pairs are
+  left out in the rows in which the ions were stopped. Along `x` the two are the
+  MATCH layer (4 `d_i`) apart: the plasma with fewer pairs follows the stopped ions
+  0.9/`Omega_ci` later. That is no problem as long as the number of ions changes
+  slowly, as in the 1D runs below. But a burst of ions leaves first too much plasma and
+  then too little. In a 2D window of only 28 `d_i`, where the ions stopped within
+  0.5/`Omega_ci` were up to 16% of the inflow, there was 10% too much next to the band
+  and 12% too little in the MATCH layer when the run ended; the shock had met neither
+  yet. (Ions that are stopped later fill part of that gap.)
+- **When.** The slab comes in at the same step. If it holds too few pairs for the count
+  of a row, the rest is taken from the next slabs.
+- **Charge.** The electron and the ion of a pair start in the same place, so leaving
+  both out leaves no charge behind.
+- **Restarts.** The count is normally used up at once, so a checkpoint loses nothing.
+  Only a rest that still waits for the next slab is not in the checkpoint, and it is
+  lost. To switch this on in a running simulation, add the line to `[setup]` in the
+  checkpoint's `meta-*.toml` (see "Restarts" under [Details](#details)).
+- **Printed lines.** A shift that leaves out pairs prints a line to the screen and to
+  `<name>.info`, and so does the first step after a start or restart:
+
+  ```
+  stopped ions at t = 5533.30: 3 pairs left out at x_max (412 since t = 0.00), 0 still to come
+  ```
+
+  After a restart the total starts again at zero, and `since` tells when that was. Pairs
+  left out also tell that the window is too short to keep all ions. `window_check.py`
+  and `downstream_cut.py` take them from `<name>.info` when they check the particle
+  number: after a restart in the same folder, copy the lines from before the checkpoint
+  back in.
+- **What it does not do.** The ions are lost all the same, also those that would have
+  turned back to the shock later: up to 30/`Omega_ci` none in a window of 96 `d_i` and
+  hardly any in one of 64 `d_i`, but 8-27% of the lost ions in one of 50 `d_i`. And the
+  band stops hot electrons too, which leaves those next to it too cold (by 12-24% at
+  30/`Omega_ci` in a 96 `d_i` window). So the length of the window remains something to
+  test.
+- **Do not** turn the band off (`refresh_width = 0.0`) at these angles, and do not let
+  it spare the ions: `REFLECT` would send them back, and the shock reflects them again
+  and again. At `theta_Bn = 15`, in a window of 64 `d_i`, turning it off made 208 ions
+  above 20 `E_p` (energy of an ion at the piston speed) by 26/`Omega_ci`. With the band,
+  and in a fixed box, there are none by then (5 in the fixed box at 30/`Omega_ci`).
+- `shock_csheet` has its own copy of the band and the slab, without this switch.
+
+### Tests of `compensate_stopped_ions`
+
+S3 with 2 filter passes, on CPUs only.
+
+- **Bit-identical on one thread.** With the switch off, the output is that of the code
+  before it: at `theta_Bn = 90` in 1D and 2D, with `B` in and out of the plane, with and
+  without cuts of the downstream, and at 30 in 1D and 2D. At 90 it is the same with the
+  switch on too, since no ion is stopped.
+- **Inflow, 1D.** Windows of 64 `d_i` up to 26/`Omega_ci`, against a fixed box of 600
+  `d_i`. The table has the plasma at rest that comes out of the band towards the shock
+  (3-25 `d_e` from the band; at the same place in the fixed box), in `n0 v_p` and averaged
+  over the time given in 1/`Omega_ci`. The last column is the density of the plasma at
+  rest from 10 `d_i` ahead of the front up to the band.
+
+  | `theta_Bn` | run | 10-15 | 15-20 | 20-26 | density, 20-26 [`n0`] |
+  | --- | --- | --- | --- | --- | --- |
+  | 15 | window, off | 1.014 | 1.027 | 1.070 | 1.14 |
+  | | window, on | 1.007 | 1.000 | 1.001 | 1.09 |
+  | | fixed box | 1.001 | 0.982 | 0.966 | 1.08 |
+  | 30 | window, off | 1.007 | 1.061 | 1.077 | 1.19 |
+  | | window, on | 1.003 | 1.004 | 1.003 | 1.12 |
+  | | fixed box | 0.997 | 0.979 | 0.986 | 1.11 |
+
+  (Statistical error of the inflow: up to 0.005 in the windows, 0.011 in the fixed box.)
+  With the switch on, the inflow stays within 1% of `n0 v_p`, and the density ahead of
+  the shock within 2% of that in the fixed box (up to 7% too high without it). Up to
+  15/`Omega_ci` the inflow is that of the fixed box within 1% too. After that the fixed
+  box itself takes in 1.5-3.5% less than `n0 v_p`: there the ions that a window loses run
+  on and set the plasma ahead in motion. That part the switch cannot bring back.
+
+  In windows of 96 `d_i` the inflow at 25-30/`Omega_ci` is 0.999 (15 deg) and 1.003 (30
+  deg) with the switch, 1.031 and 1.042 without it, and 0.983 and 0.993 in the fixed box.
+  A second random plasma at 30 deg in a window of 64 `d_i` gives 1.002-1.005 with it.
+- **The shock** in these windows of 64 `d_i`, at 18-26/`Omega_ci` with the switch: density,
+  `abs(B)` and `T_i` behind the front are within 5% of those in longer boxes, which scatter
+  by 2-6% among themselves (standard deviation). `T_e` is 1-3% too low there and 7-10%
+  right ahead of the front (5% and 10-13% without the switch), as the band stops hot
+  electrons.
+- **Particle number.** 3002 (30 deg) and 2442 pairs (15 deg) were left out, 3% of what
+  came in. The number of particles in all 53 outputs of each run is the one that the
+  printed lines give.
+- **Gauss's law** is as without the switch: residual 0.0127 against 0.0128 `n_e0` rms (30
+  deg) and 0.0125 against 0.0126 (15 deg) in the plasma that came in. In a short test
+  (window of 12 `d_i`, 5/`Omega_ci`) it is at most 0.013 `n_e0`, but up to 0.16 `n_e0` in a
+  control that leaves out only the ion of each pair.
+- **A slab that is too small.** In a test version that counts every ion 30 times, 128
+  slabs in a row were used up entirely, and the printed lines and the particle number
+  still agreed.
+- **2D at 30 deg** (`Bphi = 90`, 3 cells per `d_e`, `ppc0 = 32`). In a window of only
+  12 x 1.6 `d_i`, up to 4/`Omega_ci`, on one rank and on four (band and slab then lie in
+  different ranks), 10,120 and 10,964 pairs were left out, 10-11% of what came in. The
+  particle number agrees with the printed lines in every output, and Gauss's law is as
+  without the switch (0.014 against 0.015 `n_e0` rms). In four shifts followed ion by
+  ion, all 50 pairs were left out in the row in which an ion was stopped.
+- **Restarts** of these 2D runs from a checkpoint continue bit for bit, on one rank and on
+  four, in a test version that draws the same random numbers after a restart, and with the
+  time in the checkpoint's `meta-*.toml` in full precision (entity writes 6 decimals).
+- **2D, a longer window** (30 deg, 28 x 2 `d_i`, up to 8/`Omega_ci`), with the switch added
+  at a restart (test version and time as above). The run is bit-identical to the one
+  without it until the first ion is stopped at 5.2/`Omega_ci`. After that both species
+  have exactly as many particles less as the printed lines say (5075 at the end). It does
+  not show the inflow: most ions arrive in the last 1/`Omega_ci`, and the plasma with
+  fewer pairs is still in the MATCH layer then.
+- **With the cut of the downstream** (1D, 45 deg, window of 20 `d_i`, up to
+  12/`Omega_ci`): 7 cuts and 350 pairs left out. `downstream_cut.py check` finds the
+  expected number of particles in all 67 outputs, and Gauss's law does not change by more
+  than 3.2e-5 `n_e0` at any place.
+- **Not tested:** GPUs, the inflow in 2D, and the shock in 2D at oblique angles over a
+  longer time.
+
+### Runs for LUMI, oblique (2D, 30/`Omega_ci`)
+
+`phaseC_s3_c5_window_th30.toml` and `phaseC_s3_c5_window_th60.toml` are the shock of
+`phaseC_s3_c5_window_bphi90.toml` at `theta_Bn` = 30 and 60: `B` in the plane, full
+downstream, ions tracked. Not run yet, and `compensate_stopped_ions`, which both turn on,
+has not been tested on GPUs. Build with `-D deposit=esirkepov -D shape_order=3`: the pgen
+does not check that.
+
+| `phaseC_s3_c5_window_*.toml` | `th30` | `th60` |
+| --- | --- | --- |
+| box [`d_i`] | 200 x 20 | 200 x 20 |
+| cells; along `x` per rank (8 ranks) | 5000 x 500; 625 | 5000 x 500; 625 |
+| particles at the start; at the end | 1.6e8; 2.7e8 | 1.6e8; 2.7e8 |
+| downstream; upstream at the end [`d_i`] | 50; 150 | 60; 140 |
+| ions in the fullest rank at the end (`maxnpart` = 6e7) | 4.3e7 | 3.7e7 |
+| time on one node (8 GPUs) [h] | 4.0 | 3.7 |
+| output [GB] | 23 | 23 |
+
+- **Where the numbers come from.** Particles and lengths are those of the 1D runs. In 2D
+  the downstream should be about as long: with `gamma = 5/3` the jump conditions give 54
+  and 57 `d_i`. The time is for 118,000 steps of 10 ms plus 1.8 ns per particle on the
+  fullest rank, as above. Together that is 7.7 node-hours, which LUMI bills as 31
+  GPU-hours. A checkpoint takes about 15 GB at the end, two are kept.
+- **Length.** At 30 deg, 200 `d_i` is an estimate (see "2D" above). At 60 deg no ion runs
+  ahead in 1D, and 96 `d_i` was enough. The length here is that of the run at 30 deg, so
+  that the two can be compared and the 2D run can show whether that still holds.
+- **`compensate_stopped_ions` is on** in both. The lines "stopped ions" in `<name>.info`
+  tell how many ions the window has lost. A few pairs per line are no alarm: 1% of the
+  inflow is 480 pairs per line.
+
 ## Units and conventions
 
 - Length is in `d_e` and time in `1/omega_pe`, with `c = 1`.
@@ -736,6 +938,7 @@ change.
 | `shock_piston_2d_window.toml` | 2D, moving window, 60 x 10 `d_i`, 15/`Omega_ci`, 1e8 particles growing to 2e8 |
 | `phaseC_cut_*.toml`    | 2D, `B` in the plane, full or cut downstream, 40/`Omega_ci` (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
 | `gpu_test.toml`        | 2D, `B` in the plane, 12 x 1.6 `d_i`, a fast shock with five cuts: a quick first test on a GPU (see [Runs for LUMI](#runs-for-lumi-2d-b-in-the-plane-40omega_ci)) |
+| `phaseC_s3_c5_window_th30.toml`, `phaseC_s3_c5_window_th60.toml` | 2D, `B` in the plane, `theta_Bn` = 30 and 60, moving window, 200 x 20 `d_i`, 30/`Omega_ci` (see [Runs for LUMI, oblique](#runs-for-lumi-oblique-2d-30omega_ci)) |
 
 In 2D, `Bphi = 0` puts B along z, out of the simulation plane, which compares
 directly with 1D. `Bphi = 90` puts B in the plane, along y.

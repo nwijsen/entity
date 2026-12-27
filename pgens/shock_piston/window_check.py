@@ -13,10 +13,12 @@ y-averages, plus the fluctuations of check 5. The checks:
    downstream T_e against time: a window's shock reaches the plasma that came
    in through x_max part-way through the run, which the averages hide.
 2. Particle number: the window keeps all the plasma it has swept up, so every
-   particle snapshot must hold n_s0 (L_box + shifted length) per species.
+   particle snapshot must hold n_s0 (L_box + shifted length) per species, minus
+   the pairs that setup.compensate_stopped_ions has left out (the run prints
+   them to <name>.info).
 3. Seam at x_max: time-averaged n_i, T_e (also perpendicular and parallel to
-   B), B_z and E_y near x_max (fresh plasma enters there, inside the MATCH
-   layer and the refresh band).
+   B, which is right for theta_Bn = 90 only), B_z and E_y near x_max (fresh
+   plasma enters there, inside the MATCH layer and the refresh band).
 4. Gauss's law near the piston. The deposits conserve charge, and the plasma
    starts neutral (both species are injected at the same positions; E = 0),
    so div E = k F^N rho at every node at all times: rho deposited with the
@@ -69,6 +71,7 @@ import json
 import math
 import os
 import pickle
+import re
 import sys
 
 import numpy as np
@@ -84,6 +87,7 @@ SHOCK_CLEAR = 60.0  # [d_e] fluctuations only this far ahead of the shock (past 
 FIELDS = (("fE1", "E_x"), ("fE2", "E_y"), ("fE3", "E_z"), ("fB1", "B_x"), ("fB2", "B_y"),
           ("fB3", "B_z"))
 CACHE_VERSION = 3  # part of the window_check.pkl key: bump when gauss() or boundary() change
+LEFT_OUT_LINE = re.compile(r"stopped ions at t = ([\d.]+): (\d+) pairs left out at x_max \(\d+ since t = ([\d.]+)\)")
 
 
 def regions(ds):
@@ -213,6 +217,25 @@ class Window:
         travel = float(self.vp) * max(t - self.t0, 0.0)
         c = math.floor(travel / float(self.dx)) - self.lag
         return (c // self.ghosts) * self.ghosts if c > 0 else 0
+
+
+def pairs_left_out(run):
+    """Electron-ion pairs left out for stopped ions (setup.compensate_stopped_ions) up to
+    time t, as a function of t, from the lines in <name>.info. None if some are missing:
+    a restart starts a new .info file."""
+    def switched_on(f):
+        return int(np.ravel(run.io.attributes(f).get("setup.compensate_stopped_ions", 0))[0]) > 0
+
+    if not switched_on(run.files["fields"][-1]):
+        return lambda t: 0
+    path = os.path.join(run.outdir, f"{run.a('simulation.name')}.info")
+    text = open(path).read() if os.path.exists(path) else ""
+    lines = np.array([m.groups() for m in LEFT_OUT_LINE.finditer(text)], dtype=float).reshape(-1, 3)
+    start = lines[:, 2].min() if len(lines) else np.inf  # the lines count from here on
+    before = [f for f, t in zip(run.files["fields"], run.times()) if t < start]
+    if start > 0 and (not before or switched_on(before[-1])):
+        return None
+    return lambda t: int(lines[lines[:, 0] < t + 0.01, 1].sum())
 
 
 def cached(d, name, key, fn):
@@ -605,12 +628,19 @@ def main():
                   "| quantity | fixed box | window | deviation | |", "|---|---|---|---|---|"]
         lines += ["| " + " | ".join(row) + " |" for row in shock_rows(ref, r)]
         if g is not None:
-            bad = [(s["t"] * meta["wci"], s["npart"], s["expect"]) for s in g["snaps"]
-                   if s["npart"] != (s["expect"], s["expect"])]
-            lines += ["", f"Particle number: {len(g['snaps']) - len(bad)} of {len(g['snaps'])} "
-                      "snapshots hold exactly the swept-up plasma (per species: "
-                      "n_s0 × (box + shifted cells))."]
-            lines += [f"  t = {t:.2f}: e-/i+ = {n[0]}/{n[1]}, expected {e}" for t, n, e in bad]
+            left_out = pairs_left_out(run)
+            if left_out is None:
+                lines += ["", "Particle number: not checked, the .info file lacks lines with the pairs "
+                          "left out (restart)."]
+            else:
+                left = [left_out(s["t"]) for s in g["snaps"]]
+                bad = [(s["t"] * meta["wci"], s["npart"], s["expect"] - n) for s, n in zip(g["snaps"], left)
+                       if s["npart"] != (s["expect"] - n,) * 2]
+                lines += ["", f"Particle number: {len(g['snaps']) - len(bad)} of {len(g['snaps'])} "
+                          "snapshots hold exactly the swept-up plasma (per species: "
+                          "n_s0 × (box + shifted cells))" +
+                          (f", minus the {left[-1]} pairs left out for stopped ions" if any(left) else "") + "."]
+                lines += [f"  t = {t:.2f}: e-/i+ = {n[0]}/{n[1]}, expected {e}" for t, n, e in bad]
         else:
             lines += ["", f"Particle number and Gauss's law: not checked, {why}."]
         ins = (sm["x"] > -SEAM_DE) & (sm["x"] < -meta["ds"])

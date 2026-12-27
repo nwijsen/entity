@@ -13,11 +13,11 @@ sheet tears later, and five to ten times less flux reconnects. `shock_piston` it
 not touched: its output is the same, bit for bit. [Proposed next](#a-lumi-sized-run):
 96 x 40 `d_i`, `ppc0 = 64`, 20/`Omega_ci`, 2.3 h on one LUMI-G node.
 
-The piston, the moving window, the `MATCH` layer, the refresh band and the
-restart guard are those of `shock_piston`; its README describes them and the
-tests behind them. The difference is that the upstream is a function of
-position (`struct Upstream` in `pgen.hpp`), selected with
-`setup.csheet_geometry`:
+The piston, the moving window, the `MATCH` layer, the refresh band (without
+`compensate_stopped_ions`) and the restart guard are those of `shock_piston`; its
+README describes them and the tests behind them. The difference is that the
+upstream is a function of position (`struct Upstream` in `pgen.hpp`), selected
+with `setup.csheet_geometry`:
 
 | `csheet_geometry` | Upstream |
 | --- | --- |
@@ -697,12 +697,20 @@ at least ~`10 L` apart. A single sheet (`tanh` only) would need conducting walls
 - **Slab injection.** The sheets cross `x_max` all the time: every slab carries
   its part of both Harris populations. In geometry 1 their density in the slab
   is practically zero, so this path is only covered by a separate test.
-- **Refresh band.** Field lines cross it. Electrons stream through it, and so
-  do ions reflected at the shock, whose momenta it would erase. Either the box is
-  long enough that no reflected ion arrives, or the band has to spare particles
-  outside the upstream distribution (or be turned off, `refresh_width = 0.0`).
+- **Refresh band.** Field lines cross it. Electrons stream into it, and so
+  do ions reflected at the shock. The band turns those ions into plasma at rest,
+  which comes on top of the plasma of the slabs and reaches the shock later. Either
+  the box is long enough that no reflected ion arrives, or the next slab has to get
+  one electron-ion pair less for every ion the band stops, counted per row in y.
+  `shock_piston` does this with `setup.compensate_stopped_ions`; this pgen has its
+  own copy of the band and the slab, where it would have to be added. Do not let
+  the band spare these ions, and do not turn it off: `REFLECT` would then send them
+  back to the shock, which reflects them again. In a 1D test of `shock_piston`
+  (`theta_Bn = 15`, 64 `d_i` window), turning it off made 208 ions above 20 times the
+  energy of an ion at the piston speed by 26/`Omega_ci`, where a long box has none.
 - **Particles at `x_max`.** `REFLECT` keeps the Maxwellian intact but would
-  send reflected ions back; in geometry 1 the field holds them near the shock.
+  send reflected ions back, if the band did not stop them; in geometry 1 the field
+  holds them near the shock.
 - **`CONDUCTOR` at `x_min`** sets `B_x` to zero on the wall and mirrors it with
   the opposite sign in the ghost cells. Plasma within two cells of `x_min` would
   feel that, so the window lag has to stay on. Behind the piston there is no
@@ -716,5 +724,10 @@ With the piston and the moving window, the plasma and the field that come in thr
 `x_max` have them as well (`J_z` = -20.4 and 20.3 ± 0.6e-3 at the two sheets of
 `L = 0.5 d_i`, derived: ∓20e-3). The shock itself was not followed.
 
-A useful run needs a longer upstream (50-100 `d_i` ahead of the shock) and more
-time (30-50/`Omega_ci`) than geometry 1, on top of `L_y` for two sheets.
+A useful run needs a longer upstream and more time (30-50/`Omega_ci`) than geometry
+1, on top of `L_y` for two sheets. In 1D runs of `shock_piston` without a sheet
+(`theta_Bn` = 15 to 45, not 0 as here; `ppc0 = 64`) the first reflected ions need
+110-120 `d_i` of box ahead of the shock at 30/`Omega_ci`, and another 2-4 `d_i` per
+1/`Omega_ci` (the whole box 4-6, since the downstream grows too). In 2D they should
+get further: plan a box of 200 `d_i` for 30/`Omega_ci`. See
+[Oblique shocks](../shock_piston/README.md#oblique-and-quasi-parallel-shocks) there.

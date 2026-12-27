@@ -18,7 +18,8 @@ output.debug.as_is = true, the fields where they are on the grid):
   in, see README.md.)
 - div B in 2D [B_0 / d_e], in the same way (without the cells at x_min, where the
   CONDUCTOR boundary sets B_x = 0).
-- Particle number: what the box has swept up, minus what the cuts removed.
+- Particle number: what the box has swept up, minus what the cuts removed and the
+  pairs left out for stopped ions (setup.compensate_stopped_ions).
 - No plasma behind the wall.
 - Fields at the wall, once there has been a cut: B_t behind it over B_t in the
   first d_e ahead of it (1: the magnetic pressure is balanced), and E_t behind it
@@ -73,7 +74,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import shock_compare as sc  # noqa: E402
-from window_check import PAD, Window, as_yx, binomial, binomial2d, deposit, deposit2d, read_exact  # noqa: E402
+from window_check import PAD, Window, as_yx, binomial, binomial2d, deposit, deposit2d, pairs_left_out, read_exact  # noqa: E402
 
 CUT_LINE = re.compile(r"downstream cut at t = ([\d.]+): wall from x = (-?[\d.]+) to (-?[\d.]+), front at (-?[\d.]+), "
                       r"removed (\d+) electrons and (\d+) ions(?: \((\d+))?")
@@ -111,7 +112,7 @@ def cut_lines(run):
 def check(d):
     run, meta = open_run(d)
     order, stride, ny = int(run.a("algorithms.deposit.order")), int(run.a("output.particles.stride", 1)), meta["ny"]
-    win, cuts, tf = Window(run, order), cut_lines(run), run.times()
+    win, cuts, left, tf = Window(run, order), cut_lines(run), pairs_left_out(run), run.times()
     as_is = bool(int(run.a("output.debug.as_is", 0)))
     if stride != 1 or order > 3 or len(run.grid(0)[0]) != win.nx or not {"pX1_1", "pX1_2"} <= set(run.variables("particles")) \
             or as_is != (ny > 1):
@@ -120,7 +121,7 @@ def check(d):
     dx, ns = float(win.dx), 0.5 * float(run.a("particles.ppc0"))
     K = float(run.a("scales.q0")) / (float(run.a("scales.B0")) * float(run.a("scales.V0"))) * dx
     print(f"{d}: cuts moved the wall ahead by {run.cut_x(tf[-1]):.1f} d_e" + (
-        "" if cuts is not None else "; the .info file lacks some of them (restart), so the particle number is not checked"))
+        "" if cuts is not None and left else "; the .info file lacks some lines (restart), so the particle number is not checked"))
     n_all = win.nx + int(1.2 * (run.piston_x(tf[-1]) - run.x0) / dx) + 10
     rows, last = [], {k: np.full((ny, n_all), np.nan) for k in ("R", "divB")}
     for ip, t in enumerate(run.times("particles")):
@@ -155,8 +156,8 @@ def check(d):
             row[name + " rms"] = np.sqrt(np.mean(v ** 2))
         row["fluct"] = np.sqrt(np.mean((frho / ns) ** 2))
         row["miss"] = np.nan
-        if cuts is not None:
-            gone = cuts[cuts[:, 0] < t + 0.01][:, 4:6].sum(axis=0)
+        if cuts is not None and left:
+            gone = cuts[cuts[:, 0] < t + 0.01][:, 4:6].sum(axis=0) + left(t)
             row["miss"] = np.abs(np.array([len(xe), len(xi)]) + gone - round(ns * ny * (n + win.cells(t) + moved / dx))).max()
         row["behind"] = (xe < xw - 1e-3).sum() + (xi < xw - 1e-3).sum()
         behind, ahead = X1 < xw - 0.5 * dx, (X1 > xw) & (X1 < xw + 1.0)
@@ -173,7 +174,7 @@ def check(d):
                   f"changes by at most {v['R near'].max():.1e} near the wall and {v['R all'].max():.1e} anywhere; "
                   + (f"div B {v['divB rms'].max():.1e} B_0 / d_e rms, changes by at most {v['divB near'].max():.1e} near the wall and "
                      f"{v['divB all'].max():.1e} anywhere; " if ny > 1 else "")
-                  + (f"particle number off by {v['miss'].max():.0f}; " if cuts is not None else "") +
+                  + (f"particle number off by {v['miss'].max():.0f}; " if cuts is not None and left else "") +
                   f"{v['behind'].max():.0f} particles behind the wall; behind / ahead of it: "
                   f"B_t {np.nanmean(v['b']):.3f} ({np.nanmin(v['b']):.3f} to {np.nanmax(v['b']):.3f}), E_t / v_wall B_t {np.nanmean(v['e']):.3f}")
     if not rows:

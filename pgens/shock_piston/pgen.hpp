@@ -53,6 +53,10 @@
  * - The upstream now flows through the MATCH layer, which cools it a
  *   little. At every shift, all plasma within refresh_width of the layer's
  *   inner edge gets new momenta from the upstream Maxwellian.
+ * - Ions that run ahead of the shock (none at theta_Bn = 60, many at 45) become
+ *   plasma at rest in that band too, on top of the plasma that comes in. With
+ *   setup.compensate_stopped_ions (1D and 2D) one electron-ion pair less comes
+ *   in for each of them.
  * - Without cuts (below) the window position is a function of time only, so
  *   restarts work.
  *
@@ -199,6 +203,16 @@ namespace user {
     // band at the inner edge of the MATCH layer in which the plasma gets
     // new momenta at every shift (window only; see DefaultRefreshWidth)
     const real_t  refresh_width;
+    // leave one electron-ion pair out of the next slab for every ion from the
+    // shock that the band stops
+    const bool    compensate_stopped_ions;
+    // ions still to be compensated, per row of cells along x (in the subdomain
+    // that gets the slab)
+    array_t<int*> stopped_ions;
+    // for the log: their number, and the pairs left out since `count_start`, the
+    // start or restart of the run
+    npart_t       ions_waiting { 0 }, pairs_left_out { 0 };
+    simtime_t     count_start { -1.0 };
     // window shift [cells]: equal to the ghost-zone width, so that MPI
     // subdomains split along x can be shifted with their ghost cells
     static constexpr int window_shift { static_cast<int>(N_GHOSTS) };
@@ -241,6 +255,10 @@ namespace user {
                         metadomain.mesh().flds_bc()[0].second == FldsBC::MATCH }
       , refresh_width { params.template get<real_t>("setup.refresh_width",
                                                     DefaultRefreshWidth()) }
+      , compensate_stopped_ions { params.template get<bool>(
+          "setup.compensate_stopped_ions",
+          false) }
+      , stopped_ions { "stopped_ions", metadomain.mesh().n_active(in::x2) }
       , window_lag { params.template get<int>(
           "setup.window_lag",
           static_cast<int>(N_GHOSTS) + 1 +
@@ -291,6 +309,12 @@ namespace user {
       raise::ErrorIf(refresh_width > ZERO and not(moving_window and match_at_xmax),
                      "shock_piston: setup.refresh_width needs the moving window "
                      "and a MATCH layer at x_max",
+                     HERE);
+      raise::ErrorIf(compensate_stopped_ions and
+                       (refresh_width == ZERO or D == Dim::_3D),
+                     "shock_piston: setup.compensate_stopped_ions is for 1D and 2D "
+                     "and needs the refresh band (moving window, MATCH layer at "
+                     "x_max, setup.refresh_width > 0)",
                      HERE);
       const auto cuts = (downstream_length > ZERO);
       raise::ErrorIf(downstream_length < ZERO,
@@ -550,12 +574,22 @@ namespace user {
       };
     }
 
-    // new momenta from the upstream Maxwellian for all plasma with
-    // x_lo <= x < x_hi (positions and particle number are kept)
+    // New momenta from the upstream Maxwellian for all plasma with
+    // x_lo <= x < x_hi (positions and particle number are kept). With
+    // compensate_stopped_ions this includes the ions from the shock beyond x_hi
+    // (fast ones can jump over the band), and stopped_ions counts them.
     void Rethermalize(Domain<S, M>& domain, real_t x_lo, real_t x_hi) const {
       const real_t temps[2] = { temperature, temperature_ratio * temperature };
       for (auto s { 0u }; s < 2u; ++s) {
         auto&      species    = domain.species[s];
+        // an ion from the shock is faster than the window, or it would not get
+        // here, and than all thermal ions
+        const auto count      = compensate_stopped_ions and (s == 1u);
+        const auto u_shock    = std::max(
+          piston_velocity,
+          FIVE * math::sqrt(temps[s] / species.mass()));
+        const auto stopped    = stopped_ions;
+        const auto labels     = (species.npld_r() > 0);
         const auto maxwellian = arch::energy_dist::Maxwellian<M::Dim, M::CoordType>(
           domain.random_pool(),
           temps[s] / species.mass());
@@ -565,6 +599,8 @@ namespace user {
         auto       ux2    = species.ux2;
         auto       ux3    = species.ux3;
         auto       tag    = species.tag;
+        auto       label  = species.pld_r;
+        const auto i2     = species.i2;
         const auto metric = domain.mesh.metric;
         Kokkos::parallel_for(
           "RethermalizeBand",
@@ -576,8 +612,15 @@ namespace user {
             coord_t<M::Dim> x_Ph { ZERO };
             x_Ph[0] = metric.template convert<1, Crd::Cd, Crd::Ph>(
               static_cast<real_t>(i1(p)) + static_cast<real_t>(dx1(p)));
-            if (x_Ph[0] < x_lo or x_Ph[0] >= x_hi) {
+            const auto from_shock = count and (ux1(p) > u_shock);
+            if (x_Ph[0] < x_lo or (x_Ph[0] >= x_hi and not from_shock)) {
               return;
+            }
+            if (from_shock) {
+              Kokkos::atomic_add(&stopped((M::Dim == Dim::_1D) ? 0 : i2(p)), 1);
+              if (labels) {
+                label(p, 0) = ZERO; // upstream plasma from now on
+              }
             }
             vec_t<Dim::_3D> u { ZERO };
             maxwellian(x_Ph, u);
@@ -633,6 +676,41 @@ namespace user {
       }
       info::Print(message);
       return true;
+    }
+
+    // Take one pair out of the slab just injected (the particles from n_old on) for
+    // every ion in stopped_ions, in the same row. The electron and the ion of a pair
+    // are at the same place, so this leaves no charge. Ions for which a row has too
+    // few pairs wait for the next slab. Returns the number of pairs.
+    auto LeaveOutPairs(Domain<S, M>& domain, const npart_t (&n_old)[2]) const
+      -> npart_t {
+      const auto n_e     = n_old[0];
+      const auto n_i     = n_old[1];
+      auto       tag_e   = domain.species[0].tag;
+      auto       tag_i   = domain.species[1].tag;
+      const auto i2      = domain.species[1].i2;
+      const auto stopped = stopped_ions;
+      const auto n_rows  = static_cast<int>(domain.mesh.n_active(in::x2));
+      npart_t    left_out { 0 };
+      Kokkos::parallel_reduce(
+        "LeaveOutPairs",
+        CreateParticleRangePolicy<Dim::_1D>({ 0 },
+                                            { domain.species[1].npart() - n_i }),
+        Lambda(prtlidx_t p, npart_t & n) {
+          // round-off can put a new ion on the upper edge, in row n_rows
+          const auto row = (M::Dim == Dim::_1D) ? 0 : i2(n_i + p) % n_rows;
+          if (Kokkos::atomic_fetch_add(&stopped(row), -1) > 0) {
+            tag_e(n_e + p)  = ParticleTag::dead;
+            tag_i(n_i + p)  = ParticleTag::dead;
+            n              += 1;
+          }
+        },
+        left_out);
+      Kokkos::parallel_for(
+        "KeepWaitingIons",
+        CreateRangePolicy<Dim::_1D>({ 0 }, { domain.mesh.n_active(in::x2) }),
+        Lambda(cellidx_t j) { stopped(j) = math::max(stopped(j), 0); });
+      return left_out;
     }
 
     // move the box ahead by window_shift cells
@@ -699,12 +777,25 @@ namespace user {
         const auto edge = metadomain.mesh().extent(in::x1).second - match_width;
         Rethermalize(domain, edge, edge + refresh_width);
       }
+      if (compensate_stopped_ions) {
+        // the band need not be in the subdomain that gets the slab
+        auto stopped_h = Kokkos::create_mirror_view(stopped_ions);
+        Kokkos::deep_copy(stopped_h, stopped_ions);
+        SumOverRanks(stopped_h.data(), stopped_h.size());
+        ions_waiting = 0;
+        for (auto j { 0u }; j < stopped_h.size(); ++j) {
+          ions_waiting += static_cast<npart_t>(stopped_h(j));
+          stopped_h(j)  = at_xmax ? stopped_h(j) : 0;
+        }
+        Kokkos::deep_copy(stopped_ions, stopped_h);
+      }
 
       // new slab: fresh plasma at rest. InjectUniform injects
       // floor(ppc * cells) particles, so a little slack keeps round-off in
       // the slab width from dropping one (in 1D, one particle is ~1/64 of a
       // slab, i.e. a ~1.5% density deficit in all the injected plasma).
       // A workaround for entity's injector: drop it if that rounds instead.
+      npart_t left_out { 0 };
       if (at_xmax) {
         real_t ncol = HALF * params.template get<real_t>("particles.ppc0");
         for (auto d { 1u }; d < static_cast<unsigned int>(M::Dim); ++d) {
@@ -742,6 +833,14 @@ namespace user {
               Lambda(prtlidx_t p) { label(p, 0) = ZERO; });
           }
         }
+        if (compensate_stopped_ions) {
+          left_out = LeaveOutPairs(domain, n_old);
+        }
+      }
+      if (compensate_stopped_ions) {
+        SumOverRanks(&left_out, 1);
+        ions_waiting   -= left_out;
+        pairs_left_out += left_out;
       }
     }
 
@@ -749,6 +848,11 @@ namespace user {
       DampTransverseMeanE(domain);
       if (not moving_window) {
         return;
+      }
+      auto print_count = false;
+      if (compensate_stopped_ions and count_start < 0.0) {
+        count_start = time;
+        print_count = true;
       }
       // the box must sit where WindowCells puts it, plus whole cuts. After a
       // restart with a different window_lag (or current_filters / shape order,
@@ -766,6 +870,7 @@ namespace user {
       // the step just taken moved the piston to x_p(time + dt)
       const auto time_end = time + static_cast<simtime_t>(dt);
       const auto shift    = WindowCells(time_end) - WindowCells(time);
+      const auto n_before = pairs_left_out;
       if (shift > 0) {
         raise::ErrorIf(shift != window_shift,
                        "shock_piston: piston moved more than one window shift "
@@ -780,6 +885,18 @@ namespace user {
         for (auto n { 0 }; n < n_shifts; ++n) {
           ShiftWindow(domain);
         }
+        print_count = print_count or (pairs_left_out > n_before) or (ions_waiting > 0);
+      }
+      if (print_count) {
+        // window_check.py needs these lines for the particle number, and the one
+        // from the first step to see from when they count
+        info::Print(fmt::format("stopped ions at t = %.2f: %u pairs left out at "
+                                "x_max (%u since t = %.2f), %u still to come",
+                                time_end,
+                                pairs_left_out - n_before,
+                                pairs_left_out,
+                                count_start,
+                                ions_waiting));
       }
       if constexpr (D != Dim::_3D) {
         if (CutCells(time_end) > 0) {
