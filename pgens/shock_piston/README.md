@@ -588,6 +588,8 @@ and time. Both figures are from
 python downstream_cut.py compare FULL L10 L20 L30 --twin FULL2 --out figures
 ```
 
+These runs no longer have their output: see [Runs without output](#runs-without-output).
+
 ### Longer runs (1D, 60/`Omega_ci`)
 
 The same shock for twice as long: with the whole downstream (152 `d_i` at the end,
@@ -791,7 +793,7 @@ one electron-ion pair less for each of these ions.
   and again. At `theta_Bn = 15`, in a window of 64 `d_i`, turning it off made 208 ions
   above 20 `E_p` (energy of an ion at the piston speed) by 26/`Omega_ci`. With the band,
   and in a fixed box, there are none by then (5 in the fixed box at 30/`Omega_ci`).
-- `shock_csheet` has its own copy of the band and the slab, without this switch.
+- `shock_csheet` has its own copy of the band and the slab, with this switch as well.
 
 ### Tests of `compensate_stopped_ions`
 
@@ -942,6 +944,29 @@ cannot see. For comparison: with only the ion of each pair left out, the residua
 ```bash
 python /path/to/entity/pgens/shock_piston/acceleration.py phaseC_s3_c5_window_th30
 ```
+
+## Runs without output
+
+The runs behind the tables are not in the repository. In December 2026 the output of these
+was deleted to free disk space (fields, particles, spectra, checkpoints, large logs):
+
+- the checks of the two fixes in the window under [Details](#details), and the 2D test of
+  the window;
+- under [Cutting the downstream](#cutting-the-downstream): the tests, the comparison with
+  the full downstream and the longer runs;
+- under [Oblique and quasi-parallel shocks](#oblique-and-quasi-parallel-shocks): the short
+  2D run that measures how the noise brakes the ions, and the tests of
+  `compensate_stopped_ions`, except the 1D windows of 64 and 96 `d_i`, the fixed boxes,
+  the longer 2D window with the switch, and the run with the cut.
+
+Inputs, small logs, tables and figures are in `~/entity_output` (`old_runs.md` there lists
+the runs). Anything else needs new runs. Of the 1D runs with and without cuts, `n_i`,
+`abs(B)`, `V_x` and the temperatures over `x` and time are left as well
+(`downstream_cut/*/*/cut_fields*.npz`): read them with `numpy.load`, as
+`downstream_cut.py` stops without the output.
+
+The CPU runs of `gpu_test.toml` and `gpu_test_oblique.toml` still have their output, to
+compare a GPU with: `downstream_cut/d2/gpu_test` and `oblique/gpu/s0`.
 
 ## Units and conventions
 

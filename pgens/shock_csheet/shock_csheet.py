@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Analyse shock_csheet runs (Harris sheet facing a piston-driven shock).
+Analyse shock_csheet runs (Harris sheets and a piston-driven shock).
 
     python shock_csheet.py equilibrium OUTDIR [--control OUTDIR] [--out DIR]
     python shock_csheet.py shock       OUTDIR [--control OUTDIR] [--out DIR]
     python shock_csheet.py tearing     OUTDIR [--control OUTDIR] [--out DIR]
+    python shock_csheet.py crossing    OUTDIR [--control OUTDIR] [--out DIR]
 
 OUTDIR is the simulation output folder (holding fields/ and <name>.info), as for
 shock_piston.py, whose reader and quantities are used here; its commands (snap,
@@ -16,25 +17,39 @@ equilibrium  A run without the piston. At the start: do the loaded particles
              carry the current of the field (Ampere's law) and is the total
              pressure uniform, as derived in pgen.hpp? Then: position, width,
              density, current and temperatures of the sheet against time, and
-             the plasma far from it.
+             the plasma far from it. Tilted sheets: along their normal, averaged
+             over both.
 shock        A run with the piston. Shock position and speed, compression on
              each side of the swept-up sheet, and the field null (position,
              width, density, temperatures, current). With particle output: the
              ions reflected ahead of the front (phase.png). With all particles
              (stride 1): particle number and Gauss's law near the piston and at
              the x_max edge (from shock_piston's window_check.py).
+             Tilted sheets: speed and shape of the front, the plasma behind it, the
+             sheets ahead of it (as loaded, and those that came in at x_max) and
+             the particle number.
 tearing      A 2D run. The flux function A_z along the null line of the sheet
              (O-points against X-points: the reconnected flux), its modes and
              their growth, and maps of density and current with field lines.
+             Tilted sheets: each along its own null line, ahead of the front and
+             behind it, and by the time since the front passed.
+crossing     A run with the piston and tilted sheets. The points where the null line
+             of each sheet meets the front, and averages over time around them: the
+             plasma, the place of the front and the energetic ions. With ions that
+             are followed by number (see acceleration.py of shock_piston): where
+             along the front they first meet it, and how many of them leave it
+             upstream again, once or more often, and reach 10 E_p.
 
 Each command prints its tables and writes them to <command>.md, with the figure
 <command>.png, in --out (default: the folder above OUTDIR). The reduced data stay
-above OUTDIR in profiles.pkl and ridge.pkl, until the output changes.
+above OUTDIR in profiles.pkl, ridge.pkl, front.pkl and crossing.pkl, until the output
+changes.
 
-2D runs are analysed through y-averages. The shock is the rightmost x where the
-smoothed ion density exceeds twice the local upstream density
-n0 + n_cs sech^2((x - x_cs) / L), so that the sheet itself (2 n0 at its centre)
-does not count as a shock.
+2D runs of a facing sheet are analysed through y-averages. The shock is the
+rightmost x where the smoothed ion density exceeds twice the local upstream
+density n0 + n_cs sech^2((x - x_cs) / L), so that the sheet itself (2 n0 at its
+centre) does not count as a shock. With tilted sheets every row of cells along x
+has its own front, against the density loaded there.
 """
 
 import argparse
@@ -44,13 +59,14 @@ import os
 import pickle
 import re
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shock_piston"))
 import shock_piston as sp  # noqa: E402
 
-VERSION = 7  # of the cached data (load)
+VERSION = 9  # of the cached data (load)
 ISLAND = 0.3  # [B0 d_e] islands with less flux count as noise (a sheet at rest has ~0.1 at ppc0 = 16)
 
 
@@ -126,21 +142,55 @@ class Run(sp.Run):
             return arr.T
         return super()._as2d(arr, i)
 
+    def f(self, i, var):
+        """As in shock_piston.py. The normal output has E and B at the cell centres;
+        that of output.debug.as_is = true has them where they are on the grid and, in
+        the plane, divided by the cell size."""
+        v = super().f(i, var)
+        along = {"fB1": "x", "fB2": "y", "fE1": "y", "fE2": "x", "fE3": "xy"}.get(var)
+        if along is None or self.dim != 2 or not int(self.a("output.debug.as_is", 0)):
+            return v
+        if var[-1] != "3":
+            v = v * (self.x1_0 - self.x0) / int(np.ravel(self.attrs["grid.resolution"])[0])
+        if "x" in along:
+            v = 0.5 * (v + np.concatenate([v[:, 1:], v[:, -1:]], axis=1))
+        return 0.5 * (v + np.roll(v, -1, axis=0)) if "y" in along else v
+
+    @property
+    def piston(self):
+        return bool(self.a("setup.piston", True))
+
+    @property
+    def periodic_x(self):
+        return "periodic" in str(np.ravel(self.attrs.get("grid.boundaries.fields", ""))[0]).lower()
+
     def piston_x(self, t):
         """Position of the piston at time t; -inf in a run without one."""
-        return super().piston_x(t) if self.a("setup.piston", True) else -np.inf
+        return super().piston_x(t) if self.piston else -np.inf
 
 
 class Sheet:
-    """The Harris sheet of a run: input values and the relations in pgen.hpp."""
+    """The Harris sheets of a run: input values and the relations in pgen.hpp. The
+    profiles of tilted sheets are along their normal, with the sheet at x = 0.
+    tilt: for a run without sheets, where sheets with that tilt would be."""
 
-    def __init__(self, run):
+    def __init__(self, run, tilt=None):
+        kind = str(run.a("setup.csheet_geometry", "facing"))
         # a run of shock_piston has neither key
-        self.on = run.a("setup.x_cs") is not None and str(run.a("setup.csheet_geometry", "facing")) == "facing"
-        self.x = float(run.a("setup.x_cs")) if self.on else np.nan
+        self.on = kind == "tilted" or (kind == "facing" and run.a("setup.x_cs") is not None)
+        self.tilted = kind == "tilted" or tilt is not None
+        x_cs = float(run.a("setup.x_cs", 0.0))
+        self.x = (0.0 if self.tilted else x_cs) if self.on else np.nan
         self.L = float(run.a("setup.L", run.di))
         self.n = float(run.a("setup.n_cs", 1.0)) if self.on else 0.0
         self.sign = -1.0 if float(run.a("setup.Bphi", 0.0)) < 0 else 1.0
+        self.B, self.theta = run.bmag, 90.0  # theta_Bn
+        if self.tilted:
+            self.tilt, self.shift = float(run.a("setup.tilt", tilt)), x_cs
+            self.c, self.s = math.cos(math.radians(self.tilt)), math.sin(math.radians(self.tilt))
+            y0, y1 = np.ravel(run.attrs["grid.extent"])[2:4]
+            self.D = float(y1 - y0) * self.s / 2  # spacing along the normal
+            self.theta = math.degrees(math.acos(self.s * self.B / math.hypot(self.B, float(run.a("setup.Bg", 0.0)))))
         self.sigma0 = (run.skindepth0 / run.larmor0) ** 2
         self.jfac = run.skindepth0 ** 2 / run.larmor0  # J [q0 n0 c] = jfac dB/dx
         if self.on:
@@ -157,76 +207,145 @@ class Sheet:
         """Upstream density / n0 at x."""
         return 1.0 + self.n * self.shape(x)
 
+    def nearest(self, x, y):
+        """Tilted sheets: the distance u from the nearest one along the normal, and its
+        polarity p = +-1 (NearestTilted in pgen.hpp)."""
+        S = ((x - self.shift) * self.c + y * self.s) / self.D
+        m = np.floor(S)
+        return (S - m - 0.5) * self.D, 1.0 - 2.0 * np.mod(m, 2)
 
-def profiles(run, i):
+    def density(self, x, y):
+        """Upstream density / n0 on the grid (ny, nx), for every geometry."""
+        u = self.nearest(x[None, :], y[:, None])[0] if self.tilted else np.broadcast_to(x, (len(y), len(x)))
+        return self.n_up(u)
+
+    def depth(self, u):
+        """Flux between the centre of a sheet and the distance u from it: B L ln cosh(u / L) [B0 d_e]."""
+        return self.B * self.L * (np.logaddexp(u / self.L, -u / self.L) - math.log(2.0))
+
+    def flux(self, x, y):
+        """A_z of the loaded tilted sheets: 0 at the centres with p = +1, -2 depth(D / 2) at the others."""
+        u, p = self.nearest(x, y)
+        return -p * self.depth(u) - np.where(p < 0, 2 * self.depth(self.D / 2), 0.0)
+
+
+def moments(run, p, s, cells, n, nv, pt):
+    """Adds density, bulk velocity and temperatures of species s to the profile p, from
+    averages over `cells` cells of its density, flux and momentum flux (3 components
+    each). Temperatures are corrected by N / (N - 1) for the N particles that their mean
+    velocity was taken from."""
+    m, good = run.species[s][1], n > 0.05 * run.n_s0
+    inv = np.where(good, 1.0 / np.where(good, n, 1.0), np.nan)
+    p[f"n{s}"] = n / run.n_s0
+    count = np.maximum(p[f"n{s}"] * (0.5 * float(run.a("particles.ppc0")) * cells), 2.0)
+    for a, v, t in zip("xyz", nv, pt):
+        p[f"V{a}{s}"] = v * inv
+        p[f"T{a}{s}"] = (t * inv - m * (v * inv) ** 2) * count / (count - 1.0)
+    p[f"T{s}"] = (p[f"Tx{s}"] + p[f"Ty{s}"] + p[f"Tz{s}"]) / 3.0
+
+
+def profiles(run, sh, i):
     """y-averaged profiles of snapshot i: densities (/ upstream), bulk velocities
     [c], temperatures T_xx, T_yy, T_zz [m_e c^2] of each species, fields [B0] and
-    the current of the particles [q0 n0 c]. Temperatures are corrected by
-    N / (N - 1) for the N particles their mean velocity was taken from."""
+    the current of the particles [q0 n0 c]."""
     names = [f"f{F}{c}" for F in "BE" for c in (1, 2, 3)]
     for s in (1, 2):
         names += [f"fN_{s}"] + [f"fV{c}_{s}" for c in (1, 2, 3)] + [f"fT{c}{c}_{s}" for c in (1, 2, 3)]
     for k in range(0, len(names), 10):  # bpls takes at most ~10 names per call
         run.raw("fields", i, names[k:k + 10])
     avg = lambda v: run.f(i, v).mean(axis=0)  # noqa: E731
-    cell = 0.5 * float(run.a("particles.ppc0")) * run.f(i, "fN_1").shape[0]  # upstream particles averaged over
     p = {"x": run.grid(i)[0], "t": run.times()[i] * run.wci}
     for F in "BE":
         for c, a in zip((1, 2, 3), "xyz"):
             p[f"{F}{a}"] = avg(f"f{F}{c}")
     for s in (1, 2):
-        m = run.species[s][1]
-        n = avg(f"fN_{s}")
-        good = n > 0.05 * run.n_s0
-        inv = np.where(good, 1.0 / np.where(good, n, 1.0), np.nan)
-        p[f"n{s}"] = n / run.n_s0
-        for c, a in zip((1, 2, 3), "xyz"):
-            nv = (run.f(i, f"fN_{s}") * run.f(i, f"fV{c}_{s}")).mean(axis=0)
-            p[f"V{a}{s}"] = nv * inv
-            count = np.maximum(p[f"n{s}"] * cell, 2.0)
-            p[f"T{a}{s}"] = (avg(f"fT{c}{c}_{s}") * inv - m * (nv * inv) ** 2) * count / (count - 1.0)
-        p[f"T{s}"] = (p[f"Tx{s}"] + p[f"Ty{s}"] + p[f"Tz{s}"]) / 3.0
+        moments(run, p, s, run.f(i, "fN_1").shape[0], avg(f"fN_{s}"),
+                [(run.f(i, f"fN_{s}") * run.f(i, f"fV{c}_{s}")).mean(axis=0) for c in (1, 2, 3)],
+                [avg(f"fT{c}{c}_{s}") for c in (1, 2, 3)])
     p["Jz"] = run.n_s0 * (p["n2"] * p["Vz2"] - p["n1"] * p["Vz1"])
     p["Bt"] = np.hypot(p["By"], p["Bz"])
-    run._cache.pop(("fields", i), None)
     return p
 
 
-_run = None  # the run of a worker process
+def normal_profiles(run, sh, i, cells=None):
+    """As profiles(), for tilted sheets: averages over the cells (`cells`: a mask; default:
+    all but those within 4 L of a wall) at the same distance x from the centre of the
+    nearest sheet, where it was loaded.
+    The axes are the normal (x), the direction of B beside a sheet with p = +1 (y) and z;
+    for the sheets with p = -1 they are turned around the normal by 180 deg, which makes
+    the two alike (B_z keeps its sign). `each`: B_y and n_i for p = +1 and -1 on their own."""
+    x, y = run.grid(i)[:2]
+    u, p = sh.nearest(x[None, :], y[:, None])
+    n_bins = round(sh.D / (x[1] - x[0]))
+    k = np.minimum(((u / sh.D + 0.5) * n_bins).astype(int), n_bins - 1)
+    if cells is None:
+        cells = run.periodic_x | (np.minimum(x - x[0], x[-1] - x) > 4 * sh.L)
+    cells = np.broadcast_to(cells, u.shape)
+
+    def average(v, m=cells):
+        return np.bincount(k[m], v[m], n_bins) / np.bincount(k[m], minlength=n_bins)
+
+    def turned(v1, v2):  # components along the normal and along y
+        return sh.c * v1 + sh.s * v2, p * (sh.c * v2 - sh.s * v1)
+
+    for s in (1, 2):  # bpls takes at most ~10 names per call
+        run.raw("fields", i, [f"fN_{s}"] + [f"fV{c}_{s}" for c in (1, 2, 3)] + [f"fT{c}_{s}" for c in (11, 12, 22, 33)])
+    bn, bt = turned(run.f(i, "fB1"), run.f(i, "fB2"))
+    q = {"x": ((np.arange(n_bins) + 0.5) / n_bins - 0.5) * sh.D, "t": run.times()[i] * run.wci,
+         "Bx": average(bn), "By": average(bt), "Bz": average(run.f(i, "fB3"))}
+    q["each"] = [dict(By=average(bt, m), n2=average(run.f(i, "fN_2"), m) / run.n_s0) for m in (cells & (p > 0), cells & (p < 0))]
+    number = np.bincount(k[cells], minlength=n_bins)
+    for s in (1, 2):
+        n = run.f(i, f"fN_{s}")
+        V = *turned(run.f(i, f"fV1_{s}"), run.f(i, f"fV2_{s}")), p * run.f(i, f"fV3_{s}")
+        xx, xy, yy, zz = (run.f(i, f"fT{c}_{s}") for c in (11, 12, 22, 33))
+        nn = sh.c ** 2 * xx + 2 * sh.c * sh.s * xy + sh.s ** 2 * yy
+        moments(run, q, s, number, average(n), [average(n * v) for v in V], [average(v) for v in (nn, xx + yy - nn, zz)])
+    q["Jz"] = run.n_s0 * (q["n2"] * q["Vz2"] - q["n1"] * q["Vz1"])
+    q["Bt"] = np.hypot(q["By"], q["Bz"])
+    return q
 
 
-def _open(outdir, bpls, times):
-    global _run
-    _run = Run(outdir, bpls=bpls, units="ion")
+_run, _tilt = None, None  # the run of a worker process
+
+
+def _open(outdir, bpls, times, tilt):
+    global _run, _tilt
+    _run, _tilt = Run(outdir, bpls=bpls, units="ion"), tilt
     _run._times["fields"] = times
 
 
 def _job(task):
-    kind, i = task
-    return profiles(_run, i) if kind == "profiles" else ridge(_run, Sheet(_run), i)
+    kind, i, *more = task
+    sh = Sheet(_run, _tilt)
+    out = {"profiles": normal_profiles if sh.tilted else profiles, "ridge": null_lines if sh.tilted else ridge,
+           "front": shocked_plasma, "crossing": around_crossings}[kind](_run, sh, i, *more)
+    _run._cache.pop(("fields", i), None)
+    return out
 
 
-def load(outdir, bpls=None, kind="profiles"):
+def load(outdir, bpls=None, kind="profiles", tilt=None, points=None):
     """The run, its sheet and the reduced data of every snapshot, read with a few
-    processes and kept in <kind>.pkl next to the output folder."""
+    processes and kept in <kind>.pkl next to the output folder. For the kind "crossing":
+    the crossing points of every snapshot and, for a run without sheets, their tilt."""
     run = Run(outdir, bpls=bpls, units="ion")
     files = run.files["fields"]
     cache = os.path.join(os.path.dirname(os.path.abspath(run.outdir)), f"{kind}.pkl")
-    key = (VERSION, len(files), os.path.getmtime(files[-1]))
+    key = (VERSION, len(files), os.path.getmtime(files[-1])) + (tilt,) * (tilt is not None)
     if os.path.exists(cache):
         with open(cache, "rb") as f:
             k, data = pickle.load(f)
         if k == key:
             run._times["fields"] = np.array([p["t"] for p in data]) / run.wci
-            return run, Sheet(run), data
-    with mp.Pool(4, _open, (outdir, bpls, run.times())) as pool:
-        data = pool.map(_job, [(kind, i) for i in range(len(files))], chunksize=2)
+            return run, Sheet(run, tilt), data
+    with mp.Pool(4, _open, (outdir, bpls, run.times(), tilt)) as pool:
+        data = pool.map(_job, [(kind, i) + ((points[i],) if points is not None else ()) for i in range(len(files))], chunksize=2)
     try:
         with open(cache, "wb") as f:
             pickle.dump((key, data), f)
     except OSError:  # not writable: read everything again next time
         pass
-    return run, Sheet(run), data
+    return run, Sheet(run, tilt), data
 
 
 def table(head, rows):
@@ -275,6 +394,10 @@ def cmd_equilibrium(a):
         p["Pm"] = sh.sigma0 * (p["By"] ** 2 + p["Bz"] ** 2) / 2
     cen = np.abs(x - sh.x) < sh.L / 2
     far = (np.abs(x - sh.x) > 8 * sh.L) & (x > x[0] + 4 * sh.L) & (x < x[-1] - 4 * sh.L)
+    far_text = "more than 8 L from the sheet and 4 L from the walls"
+    if sh.tilted:
+        far = np.abs(x) > min(8 * sh.L, 0.4 * sh.D)
+        far_text = f"more than {min(8.0, 0.4 * sh.D / sh.L):g} L from the nearest sheet"
     side = {"left": far & (x < sh.x), "right": far & (x > sh.x)}
 
     def mean(key, t0, t1):  # time-averaged profile
@@ -285,8 +408,11 @@ def cmd_equilibrium(a):
 
     # --- the loaded state ---------------------------------------------------
     lines = [f"# Current-sheet equilibrium: {os.path.basename(run.outdir)}", "",
-             f"{run.dim}D, L = {sh.L:g} d_e = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, "
+             f"{run.dim}D, L = {sh.L:g} d_e = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, Bg = {run.a('setup.Bg', 0.0):g} B0, "
              f"ppc0 = {run.a('particles.ppc0'):g}, runtime {t[-1]:.1f}/Ω_ci.", "",
+             *([f"Two sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e = {sh.D / sh.L:.1f} L apart. Averages over both, at the "
+                "same distance from where each was loaded: x and y are the normal and the direction of B beside the sheet.", ""]
+               if sh.tilted else []),
              "Harris relations of pgen.hpp: "
              f"T_e,cs = {sh.T[1]:.4g}, T_i,cs = {sh.T[2]:.4g} m_e c², "
              f"V_e = {sh.V[1]:+.4g}, V_i = {sh.V[2]:+.4g} c.", ""]
@@ -352,7 +478,12 @@ def cmd_equilibrium(a):
 
     H["xc"] = H["xc"] - sh.x
     H["Jratio"], H["Pratio"] = H["Jtot"] / H["Btot"], H["Pcen"] / H["Pfar"]
-    rows = [row("position x_c − x_cs of the field reversal [d_e]", "xc", ".3f", True),
+    where = [("position x_c − x_cs of the field reversal [d_e]", "xc")]
+    if sh.tilted:
+        where = [(f"displacement of the sheet with p = {pol} along its normal [d_e]", f"xc{pol}") for pol in ("+1", "−1")]
+        for (_, key), k in zip(where, (0, 1)):
+            H[key] = np.array([fit_sheet(dict(p, **p["each"][k]), sh, run.bmag)["xc"] for p in P])
+    rows = [*(row(*w, ".3f", True) for w in where),
             row("half-width of B_y (tanh fit) [d_e]", "w", ".3f"),
             row("half-width of n_i (sech² fit) [d_e]", "wn", ".3f"),
             row("B_y far from the sheet (tanh fit) [B0]", "B", ".4f"),
@@ -366,11 +497,13 @@ def cmd_equilibrium(a):
                  row(f"T_{nm} far from the sheet [T0]", f"T{s}_far", ".4f", unit=run.T0(s))]
     lines += ["", f"Evolution: averages over the first and the last {a.tavg:g}/Ω_ci "
               f"(scatter: standard deviation of the snapshots after the first {a.tavg:g}/Ω_ci). "
-              f"Centre: |x − x_cs| < L/2. Far: more than 8 L from the sheet and 4 L from the walls.", ""]
+              f"Centre: |x − x_cs| < L/2. Far: {far_text}.", ""]
     lines += table(("quantity", "start", "end", "change", "scatter"), rows)
 
     if a.control:
-        crun, _, C = load(a.control, a.bpls)
+        crun, csh, C = load(a.control, a.bpls)
+        if csh.tilted:
+            sys.exit("equilibrium: --control takes a run without a sheet")
         cx = C[0]["x"]
         cf = (cx > cx[0] + 4 * sh.L) & (cx < cx[-1] - 4 * sh.L)
         ct = np.array([p["t"] for p in C])
@@ -394,11 +527,13 @@ def cmd_equilibrium(a):
     th = np.tanh((x - sh.x) / sh.L)
     nh = sh.n * s2
 
+    across = r"distance from the sheet along its normal $[d_i]$" if sh.tilted else r"$(x - x_{cs})/d_i$"
+
     def panel(axis, fn, title, theory):
         for (t0, t1), c, lab in spans:
             axis.plot(X[z], fn(t0, t1)[z], color=c, label=rf"$t\,\Omega_{{ci}}$ = {lab}")
         axis.plot(X[z], theory[z], label="derived", zorder=3, **REF)
-        axis.set(xlabel=r"$(x - x_{cs})/d_i$", title=title)
+        axis.set(xlabel=across, title=title)
         axis.legend()
 
     panel(ax[0, 0], lambda *w: mean("By", *w), r"$B_y/B_0$", sh.sign * run.bmag * th)
@@ -419,7 +554,7 @@ def cmd_equilibrium(a):
                            (mean("Pm", *end), AQUA, "magnetic", pb)):
         axis.plot(X[z], 1e3 * sp.smooth(y, 5)[z], color=c, label=lab)
         axis.plot(X[z], th_[z], zorder=3, **REF)
-    axis.set(xlabel=r"$(x - x_{cs})/d_i$", ylim=(0, 1.35e3 * p0),
+    axis.set(xlabel=across, ylim=(0, 1.35e3 * p0),
              title=rf"Pressure at the end $[10^{{-3}}\,n_0 m_e c^2]$ (dashed: derived)")
     axis.legend(ncol=3, loc="upper center")
     for axis, title, curves in (
@@ -454,6 +589,7 @@ def cmd_equilibrium(a):
 
 SMOOTH_DE = 5.0   # [d_e] smoothing of n_i for the shock position (as shock_piston.py)
 THRESHOLD = 2.0   # shock front: smoothed n_i / local upstream density
+HARRIS_LINE = re.compile(r"Harris pairs at t = ([\d.]+): (\d+) (loaded|came in at x_max)(?: \(\d+ since t = ([\d.]+)\))?")
 MARGIN_DE = 10.0  # [d_e] averages stay this far from the piston and the shock
 
 
@@ -541,7 +677,212 @@ def speed(r, t0, t1):
     return c[0], d.std() / t.std() * math.sqrt(tau / len(d)), d.std()
 
 
+def front_rows(run, sh, i):
+    """The shock front in every row of cells along x (nan: none): the last x where n_i is
+    above THRESHOLD times the loaded density, both averaged over SMOOTH_DE along x and y."""
+    x, y = run.grid(i)[:2]
+    n = max(1, round(SMOOTH_DE / (x[1] - x[0])))
+
+    def box(v):  # sum over n x n cells (1D: n); nothing beyond the ends in x, periodic in y
+        for axis, mode in ((1, "constant"), (0, "wrap"))[:1 + (len(y) > 1)]:
+            pad = [(0, 0), (0, 0)]
+            pad[axis] = (n // 2 + 1, (n - 1) // 2)
+            v = np.cumsum(np.pad(v, pad, mode=mode), axis=axis)
+            v = np.take(v, range(n, v.shape[axis]), axis) - np.take(v, range(v.shape[axis] - n), axis)
+        return v
+
+    above = box(run.f(i, "fN_2") / run.n_s0) > THRESHOLD * box(sh.density(x, y))
+    return np.where(above.any(axis=1), x[len(x) - 1 - np.argmax(above[:, ::-1], axis=1)], np.nan)
+
+
+def shocked_plasma(run, sh, i):
+    """Snapshot i of a run with tilted sheets, or of its control, for `shock`: the front in
+    every row, n_i averaged over y, averages over the plasma between piston and front,
+    the number of particles, and the sheets ahead of the front, those loaded at the
+    start and those that came in at x_max."""
+    x, y = run.grid(i)[:2]
+    xp, front, dx = run.piston_x(run.times()[i]), front_rows(run, sh, i), x[1] - x[0]
+    n = run.f(i, "fN_2") / run.n_s0
+    q = dict(t=run.times()[i] * run.wci, x=x, xp=xp, front=front, n2=n.mean(axis=0),
+             number=[int(np.rint(run.f(i, f"fN_{s}") * float(run.a("particles.ppc0"))).sum()) for s in (1, 2)])
+    # at least MARGIN_DE from both, or a fifth of the way from one to the other
+    margin = min(MARGIN_DE, 0.2 * (np.nanmean(front) - xp)) if np.isfinite(front).any() else np.nan
+    m = (x > xp + margin) & (x < front[:, None] - margin)
+    if margin > 1.0:
+        q["n"], weight = n[m].mean(), n[m].sum()
+        q["B"] = np.sqrt(sum(run.f(i, f"fB{c}") ** 2 for c in (1, 2, 3)))[m].mean() / run.bmag
+        q["V"] = (n * run.f(i, "fV1_2"))[m].sum() / weight / run.vp
+        for s in (1, 2):
+            count = np.maximum(run.f(i, f"fN_{s}") * float(run.a("particles.ppc0")), 2.0)  # ions per cell
+            P = sum(run.f(i, f"fT{c}{c}_{s}") - run.species[s][1] * run.f(i, f"fN_{s}") * run.f(i, f"fV{c}_{s}") ** 2 for c in (1, 2, 3))
+            q[f"T{s}"] = (P * count / (count - 1))[m].sum() / 3 / run.f(i, f"fN_{s}")[m].sum() / run.T0(s)
+        cols = (x > xp + margin) & (x < np.nanmin(front) - margin)
+        if cols.sum() * dx > 1.0:  # the pair of sheets repeats itself after L_y, its density after L_y / 2
+            d = sp.smooth2d(n, max(1, round(2.0 / dx)))[:, cols]
+            d = d - d.mean(axis=0)
+            q["alike"] = np.mean(d * np.roll(d, len(y) // 2, axis=0)) / np.mean(d ** 2)
+    if sh.tilted:
+        edge = x[-1] + 0.5 * dx - float(np.ravel(run.a("grid.boundaries.match.ds", 0.0))[-1])
+        ahead = (x > np.nanmax(front, initial=xp) + MARGIN_DE) & (x < edge)
+        loaded_to = run.x1_0 - float(np.ravel(run.a("grid.boundaries.match.ds", 0.0))[-1])
+        q["ahead"] = [(cells.sum(), normal_profiles(run, sh, i, cells)) if cells.sum() * dx > 2 * MARGIN_DE else None
+                      for cells in (ahead & (x < loaded_to), ahead & (x > run.x1_0))]
+    return q
+
+
+def check_number(run, sh, P):
+    """Particle number against what was loaded, came in with the window and was left out
+    for stopped ions, by the lines in <name>.info. Exact, from the densities."""
+    from window_check import LEFT_OUT_LINE
+
+    (x, y), dx = run.grid(0)[:2], (run.x1_0 - run.x0) / int(np.ravel(run.attrs["grid.resolution"])[0])
+    per_cell = 0.5 * float(run.a("particles.ppc0"))
+    if abs(x[1] - x[0] - dx) > 0.01 * dx:
+        return "Particle number: not checked, the field output is downsampled."
+    with open(os.path.join(run.outdir, f"{run.a('simulation.name')}.info")) as f:
+        text = f.read()
+    lines = HARRIS_LINE.findall(text)
+    loaded = [int(n) for _, n, kind, _ in lines if kind == "loaded"]
+    start = min([float(since) for *_, since in lines if since], default=0.0)  # later than 0 after a restart
+    came = np.array([(float(t), int(n)) for t, n, kind, _ in lines if kind != "loaded"]).reshape(-1, 2)
+    left = np.array([m.groups()[:2] for m in LEFT_OUT_LINE.finditer(text)], float).reshape(-1, 2)
+    extra = []
+    for p in P:
+        t = p["t"] / run.wci
+        if t > start - 0.01:
+            shifted = round((p["x"][0] - run.x0) / dx - 0.5)
+            want = round(per_cell * len(y) * (len(x) + shifted))
+            pairs = came[came[:, 0] < t + 0.01, 1].sum() - left[left[:, 0] < t + 0.01, 1].sum()
+            extra.append([n - want - int(pairs) for n in p["number"]])
+    extra = np.array(extra)
+    off = np.abs(extra - extra[0, 0]).max()
+    # every rank rounds the number of background pairs that it loads
+    fewer = loaded[0] - extra[0, 0] if loaded else 0
+    return (f"Particle number: off by {off} in {len(extra)} snapshots"
+            + (f" from t = {start * run.wci:.2f} on, where the lines in the .info file start" if start > 0 else "")
+            + f" (n0 / 2 per species in the box and the shifted cells, {loaded[0] if loaded else extra[0, 0]} pairs of the sheets at the start, "
+            f"{int(came[:, 1].sum())} that came in at x_max, {int(left[:, 1].sum())} pairs left out for stopped ions)."
+            + f" All of them, the first one too, hold {abs(fewer)} pairs {'fewer' if fewer > 0 else 'more'}: every rank rounds the "
+            "number of background pairs that it loads." * bool(fewer))
+
+
+def shock_tilted(a, run, sh):
+    """`shock` for tilted sheets: the front, the plasma behind it and the sheets ahead of it."""
+    P = load(a.outdir, a.bpls, "front")[2]
+    runs = [("with the sheets", run, P)]
+    if a.control:
+        crun, csh, C = load(a.control, a.bpls, "front")
+        if csh.on:
+            sys.exit("shock: --control takes a run without sheets")
+        runs.append(("control", crun, C))
+    R = []
+    for _, r, Q in runs:
+        t = np.array([p["t"] for p in Q])
+        rows, mean = np.array([p["front"] for p in Q]), np.full(len(Q), np.nan)
+        for i, p in enumerate(Q):
+            above = np.where(sp.smooth(p["n2"], max(1, round(SMOOTH_DE / (p["x"][1] - p["x"][0])))) > THRESHOLD)[0]
+            mean[i] = p["x"][above[-1]] if len(above) else np.nan
+        R.append(dict(t=t, xs=np.where(np.isfinite(rows).mean(axis=1) > 0.5, np.nanmean(rows, axis=1), np.nan),
+                      avg=mean, rms=np.nanstd(rows, axis=1), xp=np.array([p["xp"] for p in Q])))
+    t = R[0]["t"]
+    lines = [f"# Shock and tilted current sheets: {os.path.basename(run.outdir)}", "",
+             f"Sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e = {sh.D / sh.L:.1f} L apart, L = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, "
+             f"Bg = {run.a('setup.Bg', 0.0):g} B0, ppc0 = {run.a('particles.ppc0'):g}, runtime {t[-1]:.1f}/Ω_ci.", "",
+             f"Front: in every row of cells along x the last point where n_i (mean over {SMOOTH_DE:g} d_e) is {THRESHOLD:g} times the "
+             f"density loaded there. Speed: line fit from t = {a.tform:g}/Ω_ci on, with the error from the scatter about it.", ""]
+    rows = []
+    for name, key in (("front, mean over the rows", "xs"), ("front of n_i averaged over y (above 2 n0)", "avg")):
+        row = [name]
+        for (_, r, _), q in zip(runs, R):
+            v, err, sd = (u * f for u, f in zip(speed(dict(t=q["t"], xs=q[key]), a.tform, q["t"][-1]), (run.wci, run.wci, 1.0)))
+            row += [f"{v:.4f} ± {err:.4f} c = {v / run.vp:.3f} v_p (M_A = {v / run.vA:.1f})", f"{sd:.2f}"]
+        rows.append(row)
+    lines += table(["speed"] + [h for name, *_ in runs for h in (name, "rms [d_e]")], rows)
+    late = [q["t"] >= a.tform for q in R]
+    lines += ["", "The front is uneven along y by " + " / ".join(f"{np.nanmean(q['rms'][m]):.2f}" for q, m in zip(R, late)) +
+              " d_e rms" + " (control)" * bool(a.control) + ".", ""]
+
+    def behind(Q, m, key):
+        v = [p[key] for p, use in zip(Q, m) if use and key in p]
+        return f"{np.mean(v):.3f}" if v else "nan"
+
+    lines += table(["between piston and front"] + [name for name, *_ in runs],
+                   [[lab] + [behind(Q, m, key) for (*_, Q), m in zip(runs, late)] for key, lab in
+                    (("n", "n_i / n0"), ("B", "B / B0 (magnitude)"), ("T2", "T_i / T0"), ("T1", "T_e / T0"), ("V", "V_x,i / v_p"),
+                     ("alike", "correlation of n_i (mean over 2 x 2 d_e) with itself L_y / 2 further on"))])
+    lines += ["", f"(Averages over t ≥ {a.tform:g}/Ω_ci, {MARGIN_DE:g} d_e from the piston and the front, or a fifth of their distance if that is less.)", ""]
+
+    # the sheets ahead of the front, averaged over the snapshots
+    groups, core = [("derived", None)], sh.n * sh.L * math.tanh(1.0 / sh.L)
+    rows = [("derived", f"{sh.L:.3f}", f"{1 + core:.3f}", f"{1e3 * sh.jfac * sh.B / sh.L * core / sh.n:.2f}", "–")]
+    for k, name in enumerate(("loaded at the start", "came in at x_max")):
+        found = [p["ahead"][k] for p in P if p["ahead"][k]]
+        if not found:
+            continue
+        x, w = found[0][1]["x"], [c for c, _ in found]
+        mean = {key: np.average([q[key] for _, q in found], axis=0, weights=w) for key in ("By", "n2", "Jz")}
+        width = np.mean([fit_sheet(dict(x=x, n2=mean["n2"], By=np.average([q["each"][j]["By"] for _, q in found], axis=0, weights=w)),
+                                   sh, sh.B)["w"] for j in (0, 1)])
+        near = np.abs(x) < 1.0
+        times = [p["t"] for p in P if p["ahead"][k]]
+        rows.append((name, f"{width:.3f}", f"{mean['n2'][near].mean():.3f}", f"{1e3 * mean['Jz'][near].mean():.2f}", f"{times[0]:.1f}-{times[-1]:.1f}"))
+        groups.append((name, dict(mean, x=x)))
+    lines += table([f"sheets more than {MARGIN_DE:g} d_e ahead of the front", "half-width of B (tanh fit) [d_e]",
+                    "n_i within 1 d_e of the centre [n0]", "J_z there [1e-3 q0 n0 c]", "t [1/Ω_ci]"], rows)
+    lines += ["", check_number(run, sh, P)]
+    write(a.out, "shock", lines)
+    plot_shock_tilted(a, run, sh, runs, R, groups)
+
+
+def plot_shock_tilted(a, run, sh, runs, R, groups):
+    plt = style()
+    di, P, r = run.di, runs[0][2], R[0]
+    t, dx = r["t"], P[0]["x"][1] - P[0]["x"][0]
+    fig, ax = plt.subplots(2, 2, figsize=(12, 9), constrained_layout=True)
+    X = np.arange(P[0]["x"][0], P[-1]["x"][-1] + dx / 2, dx)
+    S = np.array([np.interp(X, p["x"], sp.smooth(p["n2"], 5), left=np.nan, right=np.nan) for p in P])
+    im = ax[0, 0].imshow(S, origin="lower", aspect="auto", interpolation="nearest", cmap=cmap("blue"), vmin=0, vmax=5,
+                         extent=[X[0] / di, X[-1] / di, t[0], t[-1]])
+    fig.colorbar(im, ax=ax[0, 0]).outline.set_visible(False)
+    ax[0, 0].plot(r["xs"] / di, t, color=INK, lw=0.9, label="front, mean over the rows")
+    ax[0, 0].plot(r["xp"] / di, t, color=INK, lw=0.9, ls=(0, (4, 3)), label="piston")
+    ax[0, 0].set(xlabel=r"$x\ [d_i]$ (upstream at rest)", ylabel=r"$t\ [\Omega_{ci}^{-1}]$", title=r"Ion density $n_i/n_0$, mean over $y$")
+    ax[0, 0].grid(False)
+    ax[0, 0].legend(loc="lower right")
+    v = speed(r, a.tform, t[-1])[0]
+    v = v if np.isfinite(v) else run.vp * 1.4 / run.wci
+    for (name, *_), q, colour in zip(runs, R, (BLUE, ORANGE)):
+        y = (q["xs"] - v * q["t"]) / di
+        ax[0, 1].plot(q["t"], y, color=colour, label=name)
+        ax[0, 1].fill_between(q["t"], y - q["rms"] / di, y + q["rms"] / di, color=colour, alpha=0.2, lw=0)
+    ax[0, 1].set(xlabel=r"$t\ [\Omega_{ci}^{-1}]$", title=rf"Front $x_s - vt$ $[d_i]$, $v$ = {v * run.wci:.4f} c (band: rms along $y$)")
+    ax[0, 1].legend()
+    i = len(P) - 1
+    (x, y), n = run.grid(i)[:2], sp.smooth2d(run.f(i, "fN_2") / run.n_s0, 3)
+    near = x < np.nanmax(P[i]["front"], initial=x[0]) + 8 * di
+    im = ax[1, 0].imshow(n[:, near], origin="lower", aspect="equal", interpolation="bilinear", cmap=cmap("blue"), vmin=0, vmax=6,
+                         extent=[x[0] / di, x[near][-1] / di, y[0] / di, y[-1] / di])
+    fig.colorbar(im, ax=ax[1, 0]).outline.set_visible(False)
+    ax[1, 0].plot(P[i]["front"] / di, y / di, ".", color=INK, ms=1.5)
+    ax[1, 0].set(xlabel=r"$x\ [d_i]$", ylabel=r"$y\ [d_i]$", title=rf"$n_i/n_0$ and the front, $t\,\Omega_{{ci}}$ = {t[-1]:.1f}")
+    ax[1, 0].grid(False)
+    u = np.linspace(-sh.D / 2, sh.D / 2, 400)
+    ax[1, 1].plot(u / di, np.tanh(u / sh.L), zorder=3, label="derived", **REF)
+    ax[1, 1].plot(u / di, sh.n_up(u), zorder=3, **REF)
+    for (name, q), colour in zip(groups[1:], (TIMES[1], TIMES[3])):
+        ax[1, 1].plot(q["x"] / di, q["By"] / sh.B, color=colour, label=f"{name}: $B$ and $n_i$")
+        ax[1, 1].plot(q["x"] / di, q["n2"], color=colour)
+    ax[1, 1].set(xlabel=r"distance from the sheet along its normal $[d_i]$", title=r"The sheets ahead of the front: $B/B_0$ along the sheet and $n_i/n_0$")
+    ax[1, 1].legend(loc="lower right")
+    path = os.path.join(a.out, "shock.png")
+    fig.savefig(path, dpi=120)
+    print(f"wrote {path}")
+
+
 def cmd_shock(a):
+    run = Run(a.outdir, bpls=a.bpls, units="ion")
+    if Sheet(run).tilted:
+        return shock_tilted(a, run, Sheet(run))
     run, sh, P = load(a.outdir, a.bpls)
     if not sh.on:
         sys.exit("shock: the run has no current sheet (pass it as --control)")
@@ -893,20 +1234,40 @@ def loaded_flux(run, sh, x):
 
 
 def flux_function(run, sh, i):
-    """x, y and A_z(y, x) [B0 d_e] of snapshot i: B_x = dA/dy, B_y = -dA/dx. The
-    B_y integral to the upstream edge gives its mean over y (A = 0 at the null of
-    the loaded sheet), B_x at the null how it varies along y. The B_y integral
-    would be wrong for that: the MATCH layer of a moving window damps B_x and B_y
-    separately, which leaves div B != 0 in the plasma it has passed."""
+    """x, y and A_z(y, x) [B0 d_e] of snapshot i: B_x = dA/dy, B_y = -dA/dx (times the sign
+    of a facing sheet). It solves laplacian(A) = dB_x/dy - dB_y/dx, with dA/dx = -B_y at both
+    ends in x and y periodic: the A that fits B_x and B_y best. Integrating them would be
+    wrong: the MATCH layer of a moving window damps B_x and B_y separately, which leaves
+    div B != 0 in the plasma it has passed. A is 0 at the null of the loaded sheet (tilted:
+    of those with p = +1), as the upstream edge tells (without a piston: the whole box)."""
     x, y = run.grid(i)[:2]
-    dx, dy = x[1] - x[0], y[1] - y[0]
-    by = run.f(i, "fB2") * sh.sign
-    A = (np.cumsum(by[:, ::-1], axis=1)[:, ::-1] - 0.5 * by) * dx - loaded_flux(run, sh, x[-1] + 0.5 * dx)
-    c = int(np.argmax(np.where(x > run.piston_x(run.times()[i]) + 2.0, A.mean(axis=0), -np.inf)))
-    bx = run.f(i, "fB1")[:, c] * sh.sign
-    bx = bx - bx.mean()
-    along = (np.cumsum(bx) - 0.5 * bx) * dy - A[:, c]
-    return x, y, A + (along - along.mean())[:, None]
+    dx, dy, ny = x[1] - x[0], y[1] - y[0], len(y)
+    bx, by = (sh.sign * run.f(i, v) for v in ("fB1", "fB2"))
+    # what B asks for as the difference of A between a cell and the next one along x and y
+    gx, gy = -0.5 * dx * (by + np.roll(by, -1, axis=1)), 0.5 * dy * (bx + np.roll(bx, -1, axis=0))
+    if not run.periodic_x:
+        gx[:, -1] = 0.0
+    w = (dx / dy) ** 2
+    F = np.fft.rfft(np.roll(gx, 1, axis=1) - gx + w * (np.roll(gy, 1, axis=0) - gy), axis=0)
+    lam = w * (2.0 - 2.0 * np.cos(2.0 * np.pi * np.arange(len(F)) / ny))  # of the second difference along y
+    if run.periodic_x:
+        both = lam[:, None] + 2.0 - 2.0 * np.cos(2.0 * np.pi * np.arange(len(x)) / len(x))
+        both[0, 0] = np.inf  # the mean of A is free
+        F = np.fft.ifft(np.fft.fft(F, axis=1) / both, axis=1)
+    else:  # a tridiagonal system along x for every mode along y but the mean
+        up = np.zeros_like(F)
+        for j in range(len(x)):
+            d = lam[1:] + (1.0 if j in (0, len(x) - 1) else 2.0) - (up[1:, j - 1] if j else 0.0)
+            up[1:, j] = 1.0 / d
+            F[1:, j] = (F[1:, j] + (F[1:, j - 1] if j else 0.0)) / d
+        for j in range(len(x) - 2, -1, -1):
+            F[1:, j] += up[1:, j] * F[1:, j + 1]
+        F[0] = np.append(0.0, np.cumsum(gx.sum(axis=0)[:-1]))
+    A = np.fft.irfft(F, ny, axis=0)
+    if sh.tilted:
+        m = x > x[-1] - 20.0 if run.piston else slice(None)
+        return x, y, A - np.mean(A[:, m] - sh.flux(x[None, m], y[:, None]))
+    return x, y, A - A[:, -1].mean() - loaded_flux(run, sh, x[-1] + 0.5 * dx) + 0.5 * dx * by[:, -1].mean()
 
 
 def smooth_y(v, dy, axis=-1):
@@ -928,7 +1289,6 @@ def ridge(run, sh, i):
     nd = int(3 * max(sh.L, run.di) / dx + 0.01)
     d = np.arange(-nd, nd + 1)
     by, n = (run.f(i, v)[j[:, None], np.clip(k[:, None] + d, 0, len(x) - 1)].mean(axis=0) for v in ("fB2", "fN_2"))
-    run._cache.pop(("fields", i), None)
     F, widths = smooth_y(A, dy, axis=0), []
     for o, separatrix in islands(smooth_y(A[j, k], dy)):
         beyond = np.where(F[o] <= separatrix)[0]
@@ -936,6 +1296,76 @@ def ridge(run, sh, i):
         widths.append(dx * max(right[0] - left[-1] - 1, 0) if len(left) and len(right) else np.nan)
     return {"t": run.times()[i] * run.wci, "y": y, "A": A[j, k], "x0": x[k], "xi": d * dx, "by": sh.sign * by,
             "n": n / run.n_s0, "widths": widths}
+
+
+def loaded_at(run, i):
+    """Where the plasma at every x of snapshot i was loaded, on average over y. The piston
+    leaves no ions behind, so those between it and x were between its start and that place."""
+    x = run.grid(i)[0]
+    if not run.piston:
+        return x
+    n = run.f(i, "fN_2").mean(axis=0)
+    return run.x0 + (np.cumsum(n) - 0.5 * n) / n.sum() * (x[-1] + 0.5 * (x[1] - x[0]) - run.x0)
+
+
+def null_lines(run, sh, i):
+    """The null lines of the two tilted sheets (p = +1, -1) of snapshot i. Points every cell
+    along the sheets as they were loaded, X: where a point was along x, which is the same in
+    all snapshots. Each null is looked for where the shock has moved the plasma to that
+    was on the normal through X: where p A is largest. lost: p (A of the loaded null - A)
+    there, the flux the null line has lost [B0 d_e] (nan: behind the piston); x, y: where that
+    is; zone: 1 more than MARGIN_DE ahead of the front of its row, -1 behind that front and
+    well away from the piston (as in shocked_plasma), else 0. islands: for both sheets X of the
+    O-points, their flux above the separatrix and the width of that, across the sheet."""
+    x, y, A = flux_function(run, sh, i)
+    dx, dy, ny, front = x[1] - x[0], y[1] - y[0], len(y), front_rows(run, sh, i)
+    t, xl = run.times()[i], loaded_at(run, i)
+    xp, edge = run.piston_x(t), x[-1] + 0.5 * dx
+    n_X = (round if run.periodic_x else int)((edge - run.x0) / (dx * sh.s))
+    X = run.x0 + (np.arange(n_X) + 0.5) * ((edge - run.x0) / n_X if run.periodic_x else dx * sh.s)
+    du = sh.D / round(sh.D / dx)
+    u = np.arange(0.5 * (du - sh.D), 0.5 * sh.D, du)
+    squeeze = np.gradient(sp.smooth(xl, round(SMOOTH_DE / dx)), dx)  # compression along x
+    q = dict(t=t * run.wci, X=X, xp=xp, front=np.nanmean(front) if np.isfinite(front).any() else np.nan,
+             lost=np.full((2, n_X), np.nan, np.float32), x=np.full((2, n_X), np.nan, np.float32),
+             y=np.full((2, n_X), np.nan, np.float32), zone=np.zeros((2, n_X), np.int8), islands=[])
+    margin = np.fmin(MARGIN_DE, 0.2 * (q["front"] - xp))
+    use = np.flatnonzero(np.interp(X, xl, x) > xp + 2.0)
+    for k, p in enumerate((1.0, -1.0)):
+        at = X[use, None] + u * sh.c  # loaded positions (point, u)
+        col = (at - x[0]) / dx if run.periodic_x else np.interp(at, xl, np.arange(len(x)))
+        row = (((k + 0.5) * sh.D - (X[use, None] - sh.shift) * sh.c) / sh.s + u * sh.s - y[0]) / dy
+        i0, j0 = np.floor(col).astype(int), np.floor(row).astype(int)
+        fx, fy = col - i0, row - j0
+        i0, i1 = (np.mod(v, len(x)) if run.periodic_x else np.minimum(v, len(x) - 1) for v in (i0, i0 + 1))
+        j0, j1 = np.mod(j0, ny), np.mod(j0 + 1, ny)
+        F = p * ((1 - fy) * ((1 - fx) * A[j0, i0] + fx * A[j0, i1]) + fy * ((1 - fx) * A[j1, i0] + fx * A[j1, i1]))
+        if not run.periodic_x:
+            F[(at < run.x0) | (at > edge)] = -np.inf
+        top, own = np.argmax(F, axis=1), np.arange(len(use))
+        line = smooth_line(F[own, top], dx, run.periodic_x)
+        null = 0.0 if p > 0 else 2 * sh.depth(sh.D / 2)  # p A of the loaded null
+        q["lost"][k, use] = null - line
+        xn, yn = np.mod(col[own, top], len(x)), np.mod(row[own, top], ny)
+        q["x"][k, use], q["y"][k, use] = x[0] + xn * dx, y[0] + yn * dy
+        off = q["x"][k, use] - np.nan_to_num(front[np.minimum(yn.astype(int), ny - 1)], nan=xp)
+        q["zone"][k, use] = np.where(off > MARGIN_DE, 1, np.where((off < 0) & (q["x"][k, use] > xp + margin), -1, 0))
+        found = []
+        for o, separatrix in islands(line, run.periodic_x):
+            across = np.mean([F[j % len(F)] for j in range(o - 1, o + 2)], axis=0)
+            beyond = np.flatnonzero(~(across > separatrix))
+            left, right = beyond[beyond < top[o]], beyond[beyond > top[o]]
+            width = du * (right[0] - left[-1] - 1) if len(left) and len(right) else np.nan
+            r = np.interp(q["x"][k, use[o]], x, squeeze)
+            found.append((X[use[o]], line[o] - separatrix, width / math.hypot(r * sh.c, sh.s)))
+        q["islands"].append(np.array(found).reshape(-1, 3))
+    return q
+
+
+def smooth_line(v, step, closed):
+    """Average over 1 d_e along a line with points every `step` (shorter at its ends)."""
+    w = max(1, int(0.5 / step + 0.01))
+    return smooth_y(v, step) if closed else sp.smooth(v, 2 * w + 1)
 
 
 def reconnected(R):
@@ -947,10 +1377,14 @@ def reconnected(R):
     return A, A.max(axis=1) - A.min(axis=1), np.abs(np.fft.rfft(A, axis=1)) * 2 / A.shape[1]
 
 
-def islands(a):
+def islands(a, closed=True):
     """The islands along a periodic line with flux function a: for each the index of
     its O-point and the level of its separatrix, a at the higher of the X-points on
-    its two sides. X-points are minima more than ISLAND below the maxima around them."""
+    its two sides. X-points are minima more than ISLAND below the maxima around them.
+    On a line with two ends (closed = False) an island needs both its X-points inside."""
+    if not closed:
+        found, ends = islands(np.append(a, 1e9)), (a[0], a[-1])
+        return [(o, x) for o, x in found if o < len(a) and x not in ends]
     top = int(np.argmax(a))
     a = np.append(np.roll(a, -top), a[top])
     o, x, ref, down = [0], [], 0, True  # down: looking for a minimum; ref: the extremum so far
@@ -975,7 +1409,139 @@ def growth(t, a, lo, hi):
     return np.polyfit(t[i0:i1 + 1], np.log(a[i0:i1 + 1]), 1)[0], t[i0], t[i1]
 
 
+AGES = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)  # [1/Omega_ci] since the front passed
+
+
+def tearing_tilted(a, run, sh):
+    """`tearing` for tilted sheets: each along its own null line, ahead of the front and behind it."""
+    if a.control:
+        sys.exit("tearing: no --control for tilted sheets, the sheets ahead of the front show how they do without a shock")
+    R = load(a.outdir, a.bpls, "ridge")[2]
+    t, front = np.array([q["t"] for q in R]), np.array([q["front"] for q in R])
+    # when the front came past the places X (loaded positions: ahead of it the plasma is at rest)
+    far = np.maximum.accumulate(np.nan_to_num(front, nan=-np.inf))
+    X = max((q["X"] for q in R), key=len)
+    passed = np.array([t[np.argmax(far > v)] if far[-1] > v else np.nan for v in X]) if run.piston else np.full(len(X), np.nan)
+    places = {"ahead": 1, "behind": -1} if run.piston else {"ahead": 1}  # the zones of null_lines
+    flux = {w: np.full((len(R), 2), np.nan) for w in places}  # max A - min A along the null line
+    isl = {w: [] for w in places}  # t, sheet, flux, width and age of every island
+    for i, q in enumerate(R):
+        age = np.maximum(np.nan_to_num(t[i] - passed[:len(q["X"])]), 0.0)
+        for w, zone in places.items():
+            for k in (0, 1):
+                here = q["zone"][k] == zone
+                v = q["lost"][k][here & np.isfinite(q["lost"][k])]
+                if len(v) > 10:
+                    flux[w][i, k] = v.max() - v.min()
+                own = np.searchsorted(q["X"], q["islands"][k][:, 0] - 1e-6)
+                isl[w] += [(t[i], k, f, width, age[j]) for j, (_, f, width) in zip(own, q["islands"][k]) if here[j]]
+    isl = {w: np.array(v).reshape(-1, 5) for w, v in isl.items()}
+
+    lines = [f"# Tearing of tilted sheets: {os.path.basename(run.outdir)}", "",
+             f"Sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e = {sh.D / sh.L:.1f} L apart, L = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, "
+             f"Bg = {run.a('setup.Bg', 0.0):g} B0, ppc0 = {run.a('particles.ppc0'):g}, runtime {t[-1]:.1f}/Ω_ci.", "",
+             "A: flux function along the null line of each sheet [B0 d_e], averaged over 1 d_e. Reconnected flux: max A − min A "
+             "along it" + (" (behind the front this also holds what the older parts have lost more by annihilation)" if run.piston else "") +
+             f". Islands: with a flux of more than {ISLAND:g} between the O-point and the higher of its two X-points; width: of "
+             "that separatrix at the O-point, across the sheet. p = ±1: the two sheets." +
+             (f" Ahead: more than {MARGIN_DE:g} d_e ahead of the front. Behind: from the front to {MARGIN_DE:g} d_e from the piston, or a "
+              "fifth of the way if that is less." if run.piston else ""), ""]
+    edges = np.linspace(0.0, t[-1], min(5, max(1, len(t) // 3)) + 1)
+    rows = []
+    for t0, t1 in zip(edges, edges[1:]):
+        m, row = (t > t0) & (t <= t1 + 1e-9), [f"{t0:.1f}-{t1:.1f}"]
+        for w in places:
+            f = flux[w][m]
+            s = isl[w][(isl[w][:, 0] > t0) & (isl[w][:, 0] <= t1 + 1e-9)]
+            row += [" / ".join(f"{np.nanmean(v):.2f}" if np.isfinite(v).any() else "–" for v in f.T),
+                    f"{np.nanmax(f):.2f}" if np.isfinite(f).any() else "–", f"{len(s) / m.sum():.1f}"]
+            row += [f"{s[:, 2].mean():.2f}", f"{np.nanmean(s[:, 3]):.1f}"] if len(s) else ["–", "–"]
+        rows.append(row)
+    lines += table(["t [1/Ω_ci]"] + [h.format(w + ": " if run.piston else "") for w in places for h in
+                    ("{}reconnected flux, mean, p = +1 / −1", "max", "islands", "their mean flux", "mean width [d_e]")], rows)
+    if run.piston:
+        # every point of a null line by the time since the front passed the plasma there
+        rows = []
+        for a0, a1 in zip(AGES, AGES[1:]):
+            length, lost, top = 0.0, [], 0.0
+            for i, q in enumerate(R):
+                age = np.maximum(np.nan_to_num(t[i] - passed[:len(q["X"])]), 0.0)
+                m = (age >= a0) & (age < a1) & (q["zone"] == -1)
+                length += m.sum() * (q["X"][1] - q["X"][0]) / sh.s
+                lost += [q["lost"][m].mean()] if m.any() else []
+                top = max(top, q["lost"][m].max(initial=0.0))
+            s = isl["behind"][(isl["behind"][:, 4] >= a0) & (isl["behind"][:, 4] < a1)]
+            if length > 0:
+                rows.append([f"{a0:g}-{a1:g}", f"{100 * len(s) / length:.2f}"]
+                            + ([f"{s[:, 2].mean():.2f}", f"{s[:, 2].max():.2f}", f"{np.nanmean(s[:, 3]):.1f}"] if len(s) else ["–"] * 3)
+                            + [f"{np.mean(lost):+.2f}", f"{top:.2f}"])
+        lines += ["", "Behind the front, by the time since it passed. Lost: how far A has fallen below its loaded value at the "
+                  "null, by reconnection and annihilation.", ""]
+        lines += table(["time since [1/Ω_ci]", "islands per 100 d_e of loaded sheet", "their mean flux", "largest", "mean width [d_e]",
+                        "flux lost at the null, mean", "largest"], rows)
+    write(a.out, "tearing", lines)
+    plot_tearing_tilted(a, run, sh, R, t, X, flux)
+
+
+def plot_tearing_tilted(a, run, sh, R, t, X, flux):
+    plt = style()
+    di = run.di
+    idx = sorted({int(np.argmin(np.abs(t - v))) for v in a.times or t[-1] * np.array((0.25, 0.5, 0.75, 1.0))})
+    fig = plt.figure(figsize=(14, 12), layout="constrained")
+    top, bottom = fig.subfigures(2, 1, height_ratios=(7.5, 3.6))
+    maps = top.subplots(2, len(idx), sharex=True, sharey=True, squeeze=False)
+    near = a.dA * np.array((0.1, 0.5))  # field lines also this close to the null lines
+    levels = np.unique(np.concatenate([-near, -np.arange(1, 2 * sh.depth(sh.D / 2) / a.dA) * a.dA, near - 2 * sh.depth(sh.D / 2)]))
+    for c, i in enumerate(idx):
+        x, y, A = flux_function(run, sh, i)
+        m = (x > run.piston_x(run.times()[i])) & (x < (R[i]["front"] + a.half * di if run.piston else np.inf))
+        x0 = run.piston_x(run.times()[i]) if run.piston else 0.0
+        jz = sh.jfac * (np.gradient(run.f(i, "fB2"), x, axis=1) - np.gradient(run.f(i, "fB1"), y, axis=0))
+        for axis, v, cm, lim, lab in ((maps[0, c], sp.smooth2d(run.f(i, "fN_2") / run.n_s0, 2), "blue", (0, a.nmax), r"$n_i/n_0$ (mean over 2 x 2 cells)"),
+                                      (maps[1, c], 1e3 * sp.smooth2d(jz, 2), "diverging", (-a.jmax, a.jmax),
+                                       r"$J_z$ (from curl B) $[10^{-3}\,q_0 n_0 c]$")):
+            im = axis.imshow(v[:, m], origin="lower", aspect="equal", interpolation="bilinear", cmap=cmap(cm), vmin=lim[0], vmax=lim[1],
+                             extent=[(x[m][0] - x0) / di, (x[m][-1] - x0) / di, y[0] / di, y[-1] / di])
+            axis.contour((x[m] - x0) / di, y / di, A[:, m], levels=levels, colors=INK, linewidths=0.4, linestyles="solid")
+            axis.set_title(rf"$t\,\Omega_{{ci}}$ = {t[i]:.1f}")
+            axis.grid(False)
+            if c == len(idx) - 1:
+                bar = top.colorbar(im, ax=maps[int(axis is maps[1, c])], pad=0.01, shrink=0.9)
+                bar.outline.set_visible(False)
+                bar.set_label(lab)
+        run._cache.pop(("fields", i), None)
+    for axis in maps[:, 0]:
+        axis.set_ylabel(r"$y/d_i$")
+    for axis in maps[1]:
+        axis.set_xlabel(r"$(x - x_p)/d_i$ (from the piston)" if run.piston else r"$x/d_i$")
+    ax = bottom.subplots(1, 3)
+    lost = np.full((2, len(R), len(X)), np.nan)
+    for i, q in enumerate(R):
+        lost[:, i, :len(q["X"])] = q["lost"]
+    lim = max(1.0, np.nanpercentile(lost, 99.8))
+    for axis, v, name in zip(ax, lost, ("+1", "-1")):
+        im = axis.imshow(v, origin="lower", aspect="auto", cmap=cmap("blue"), vmin=0, vmax=lim, interpolation="nearest",
+                         extent=[X[0] / di, X[-1] / di, t[0], t[-1]])
+        axis.plot([q["front"] / di for q in R], t, color=INK, lw=0.9)
+        axis.set(xlabel=r"where the sheet was loaded, $x/d_i$", ylabel=r"$t\ [\Omega_{ci}^{-1}]$", xlim=(X[0] / di, X[-1] / di),
+                 title=rf"Flux lost at the null of $p = {name}$ $[B_0 d_e]$")
+        axis.grid(False)
+    bottom.colorbar(im, ax=ax[1], pad=0.02).outline.set_visible(False)
+    for w, ls, where in (("ahead", (0, (4, 2)) if run.piston else "-", ", ahead of the front" * run.piston), ("behind", "-", ", behind the front")):
+        for k, colour in ((0, BLUE), (1, ORANGE)):
+            if w in flux:
+                ax[2].semilogy(t, flux[w][:, k], color=colour, ls=ls, label=f"$p = {('+1', '-1')[k]}$" + where)
+    ax[2].set(xlabel=r"$t\ [\Omega_{ci}^{-1}]$", title=r"Reconnected flux, max $A$ - min $A$ $[B_0 d_e]$")
+    ax[2].legend()
+    path = os.path.join(a.out, "tearing.png")
+    fig.savefig(path, dpi=130)
+    print(f"wrote {path}")
+
+
 def cmd_tearing(a):
+    run = Run(a.outdir, bpls=a.bpls, units="ion")
+    if Sheet(run).tilted:
+        return tearing_tilted(a, run, Sheet(run))
     run, sh, P = load(a.outdir, a.bpls)
     if run.dim < 2 or not sh.on:
         sys.exit("tearing: needs a 2D run with a current sheet")
@@ -1125,22 +1691,400 @@ def plot_tearing(a, run, sh, R, t, y, ly, A, dpsi, modes, w, ctl, hit, out):
 
 
 # --------------------------------------------------------------------------- #
+#  The points where tilted sheets meet the front                              #
+# --------------------------------------------------------------------------- #
+
+PLACES = 11  # bins along the front in the tables; the middle one holds the crossing point
+FINE = 4  # bins along y of the maps, for each of those
+REACH_DI, BIN_DI = 10.0, 0.2  # [d_i] the maps go this far from the front; size of their bins along x
+BEHIND_DI = (1.0, 6.0)  # [d_i] the tables average the plasma this far behind the front of its row
+BLOCK = 2.0  # [1/Omega_ci] errors: from the scatter between blocks of this length
+ENERGETIC = 10.0  # [E_p]
+SUMS = ("cells", "n2", "n1", "B", "Bx", "By", "Bz", "Vx", "Vy", "Vz", "T2", "T1", "Jz")  # V weighted with n2, T with n
+
+
+def short_way(v, ly):
+    """The distance v along the periodic y, the short way round."""
+    return v - ly * np.round(v / ly)
+
+
+def height(run):
+    y0, y1 = np.ravel(run.attrs["grid.extent"])[2:4]
+    return float(y0), float(y1 - y0)
+
+
+def crossing_points(run, sh, P, R=None):
+    """For every snapshot the mean front and the y where each sheet (p = +1, -1) meets the
+    front (nan: it does not), and how far its null line is from its loaded place there, along
+    the normal. The null line is followed from upstream to the first point that is not ahead
+    of the front of its row. P, R: the snapshots of shocked_plasma() and null_lines(). Without
+    R, in a run without sheets: the straight lines where the sheets would be."""
+    y0, ly = height(run)
+    points, off = np.full((len(P), 3), np.nan), np.full((len(P), 2), np.nan)
+    for i, p in enumerate(P):
+        front = p["front"]
+        if not np.isfinite(front).any():
+            continue
+        points[i, 0] = np.nanmean(front)
+        for k in (0, 1):
+            if R is None:
+                x = p["x"]
+                y = y0 + np.mod(((k + 0.5) * sh.D - (x - sh.shift) * sh.c) / sh.s - y0, ly)
+            else:
+                known = np.isfinite(R[i]["x"][k])
+                x, y = R[i]["x"][k][known].astype(float), R[i]["y"][k][known].astype(float)
+            ahead = x - front[np.clip(((y - y0) / ly * len(front)).astype(int), 0, len(front) - 1)]
+            j = np.flatnonzero(~(ahead > 0))
+            if len(j) and j[-1] < len(x) - 1:
+                j = j[-1]
+                w = ahead[j] / (ahead[j] - ahead[j + 1])
+                points[i, k + 1] = y0 + np.mod(y[j] + w * short_way(y[j + 1] - y[j], ly) - y0, ly)
+                off[i, k] = sh.nearest(x[j] + w * (x[j + 1] - x[j]), points[i, k + 1])[0]
+    return points, off
+
+
+def unwrapped(run, sh, points):
+    """The crossing points as functions of time without jumps of L_y: a plane sheet and a
+    plane front would meet at y = const - (front) cot(tilt)."""
+    ly, cot = height(run)[1], sh.c / sh.s
+    Y = np.full((len(points), 2), np.nan)
+    for k in (0, 1):
+        m = np.isfinite(points[:, k + 1])
+        rest = points[m, k + 1] + cot * points[m, 0]
+        if len(rest):
+            Y[m, k] = np.cumsum(np.r_[rest[0], short_way(np.diff(rest), ly)]) - cot * points[m, 0]
+    return Y
+
+
+def places(y, points, ly, n):
+    """For every y the sheet whose crossing point (the last axis of points) is nearest, and the
+    bin of its distance from it, n bins over L_y / 2."""
+    d = short_way(np.asarray(y)[..., None] - points, ly)
+    k = np.argmin(np.abs(d), axis=-1)
+    d = np.take_along_axis(d, k[..., None], axis=-1)[..., 0]
+    return k, np.clip(((d / (0.5 * ly) + 0.5) * n).astype(int), 0, n - 1)
+
+
+def around_crossings(run, sh, i, points):
+    """Snapshot i around its crossing points, for each sheet: sums of SUMS over the cells in
+    bins of y - (nearest crossing point) and x - (mean front) (`maps`), the same for the
+    plasma BEHIND_DI behind the front of its row (`behind`), and the front of the rows less
+    its mean (`front`, in `rows` rows). B_x, B_y, V_z and J_z times p: the two sheets are
+    mirror images of each other (z -> -z)."""
+    n_y, n_x = PLACES * FINE, 2 * round(REACH_DI / BIN_DI)
+    q = dict(t=run.times()[i] * run.wci, maps=np.zeros((2, n_y, n_x, len(SUMS)), np.float32),
+             behind=np.zeros((2, n_y, len(SUMS))), front=np.zeros((2, n_y)), rows=np.zeros((2, n_y)))
+    if not np.isfinite(points).all():
+        return q
+    x, y = run.grid(i)[:2]
+    front, ly = front_rows(run, sh, i), height(run)[1]
+    k, row = places(y, points[1:], ly, n_y)
+    good = np.isfinite(front)
+    np.add.at(q["rows"], (k[good], row[good]), 1)
+    np.add.at(q["front"], (k[good], row[good]), front[good] - points[0])
+
+    near = np.flatnonzero(np.abs(x - points[0]) < (REACH_DI + 2 * BEHIND_DI[1]) * run.di)
+    use = slice(near[0], near[-1] + 1)
+    for s in (1, 2):  # bpls takes at most ~10 names per call
+        run.raw("fields", i, [f"fN_{s}"] + [f"fV{c}_{s}" for c in (1, 2, 3)] + [f"fT{c}{c}_{s}" for c in (1, 2, 3)])
+    b = {c: run.f(i, f"fB{c}") for c in (1, 2, 3)}
+    v = dict(cells=np.ones((len(y), len(x[use]))), B=np.sqrt(b[1] ** 2 + b[2] ** 2 + b[3] ** 2)[:, use],
+             Bx=b[1][:, use], By=b[2][:, use], Bz=b[3][:, use],
+             Jz=sh.jfac * (np.gradient(b[2], x, axis=1) - (np.roll(b[1], -1, axis=0) - np.roll(b[1], 1, axis=0)) / (2 * (y[1] - y[0])))[:, use])
+    for s in (1, 2):
+        n, V = run.f(i, f"fN_{s}")[:, use], [run.f(i, f"fV{c}_{s}")[:, use] for c in (1, 2, 3)]
+        count = np.maximum(n * float(run.a("particles.ppc0")), 2.0)  # particles in the cell
+        P = sum(run.f(i, f"fT{c}{c}_{s}")[:, use] - run.species[s][1] * n * V[c - 1] ** 2 for c in (1, 2, 3))
+        v[f"n{s}"], v[f"T{s}"] = n / run.n_s0, P * count / (count - 1) / 3 / run.n_s0 / run.T0(s)
+        if s == 2:
+            v.update({f"V{a}": v["n2"] * V[c] / run.vp for c, a in enumerate("xyz")})
+    if sh.on:
+        for name in ("Bx", "By", "Vz", "Jz"):
+            v[name] = v[name] * np.where(k == 0, 1.0, -1.0)[:, None]
+    column = np.floor((x[use] - points[0]) / (BIN_DI * run.di) + n_x // 2).astype(int)
+    lag = (front[:, None] - x[use]) / run.di
+    inside, behind = (column >= 0) & (column < n_x), (lag > BEHIND_DI[0]) & (lag < BEHIND_DI[1])
+    place = k * n_y + row
+    at = (place[:, None] * n_x + column)[:, inside].ravel()
+    own = np.broadcast_to(place[:, None], behind.shape)[behind]
+    for c, name in enumerate(SUMS):
+        q["maps"][..., c] = np.bincount(at, v[name][:, inside].ravel(), 2 * n_y * n_x).reshape(2, n_y, n_x)
+        q["behind"][..., c] = np.bincount(own, v[name][behind], 2 * n_y).reshape(2, n_y)
+    return q
+
+
+def ratio(num, den):
+    """num / den, both summed over the blocks (the first axis): in every bin (the second), in all
+    of them together, and the chi^2 per degree of freedom of the bins against that, about 1 if
+    they only scatter by their errors. Errors: from leaving out one block at a time; those of
+    the bins are of their difference from all together, so that what changes with time in all
+    bins alike does not count."""
+    n, N, D = len(num), num.sum(axis=0), den.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        each, total = (N - num) / (D - den), (N - num).sum(axis=1) / (D - den).sum(axis=1)
+        v, err = N / D, spread(each - total[:, None])
+        m = np.isfinite(v) & (err > 0)
+        # (n - 3) / (n - 1): the errors are themselves known from n blocks only
+        chi2 = (((v - N.sum() / D.sum())[m] / err[m]) ** 2).sum() / (m.sum() - 1) * (n - 3) / (n - 1) if m.sum() > 1 and n > 3 else np.nan
+        return v, err, N.sum() / D.sum(), spread(total), chi2
+
+
+def spread(each):
+    """The error of a value from its values without each block (the jackknife)."""
+    return np.sqrt((len(each) - 1) / len(each) * ((each - each.mean(axis=0)) ** 2).sum(axis=0))
+
+
+def weight(name):
+    """What the mean of a quantity of SUMS is weighted with."""
+    return "cells" if name in ("n2", "n1", "B", "Bx", "By", "Bz", "Jz") else "n1" if name == "T1" else "n2"
+
+
+def first_meetings(run, r, t, Y, tform):
+    """The ions of the group shock of acceleration.py that first met the front after tform:
+    the time, sheet and bin (of PLACES) of the nearest crossing point, and whether the ion has left the
+    front upstream once, twice and three times, and has reached ENERGETIC in the frames of the
+    upstream plasma and the shock."""
+    c, ions = r["crossings"], r["ions"]
+    y0, ly = height(run)
+    n_out = np.bincount(c["who"][c["out"]], minlength=len(ions))
+    first = c[np.r_[True, c["who"][1:] != c["who"][:-1]][:len(c)]]  # sorted by ion and time
+    first = first[~first["out"] & (ions["group"][first["who"]] == 0) & (first["t"] * run.wci >= tform)]
+    at = np.stack([np.interp(first["t"], t / run.wci, Y[:, k]) for k in (0, 1)], axis=-1)
+    k, place = places(y0 + first["y"] * ly, at, ly, PLACES)
+    who = first["who"]
+    return dict(t=first["t"] * run.wci, sheet=k, place=place,
+                did=np.array([n_out[who] >= n for n in (1, 2, 3)] + [ions["top"][who, f] > ENERGETIC for f in (0, 1)]))
+
+
+def energetic_map(run, r, t, points, Y, tform):
+    """Density of the ions (group shock) above ENERGETIC in the upstream frame, in the bins of
+    the maps of around_crossings [n0]."""
+    n_y, n_x, total, outputs = PLACES * FINE, 2 * round(REACH_DI / BIN_DI), 0.0, 0
+    y0, ly = height(run)
+    track = r["track"]
+    for o in r["outs"]:
+        if o["t"] * run.wci < tform:
+            continue
+        m = o["E"][0] > ENERGETIC
+        m &= o.get("group", np.zeros(len(m), np.int8)) == 0
+        rows = np.array([np.interp(o["t"], track["t"], line) for line in track["front"].T])  # the front then
+        x = o["d"][m] * run.di + rows[np.minimum((o["y"][m] * len(rows)).astype(int), len(rows) - 1)] - rows.mean()
+        at = np.array([np.interp(o["t"] * run.wci, t, Y[:, k]) for k in (0, 1)])
+        k, place = places(y0 + o["y"][m] * ly, at, ly, n_y)
+        column = np.floor(x / (BIN_DI * run.di) + n_x // 2).astype(int)
+        ok = (column >= 0) & (column < n_x)
+        total = total + np.bincount(((k * n_y + place) * n_x + column)[ok], minlength=2 * n_y * n_x).reshape(2, n_y, n_x)
+        outputs += 1
+    cells = BIN_DI * run.di * 0.5 * ly / n_y / r["m"]["dx"] ** 2  # in a bin of one sheet
+    return total * r["m"]["stride"] / (0.5 * r["m"]["ppc"] * cells * max(outputs, 1))
+
+
+def read_crossing(outdir, a, tilt=None):
+    """All that `crossing` needs of a run; tilt: of imaginary sheets, in a run without."""
+    P = load(outdir, a.bpls, "front")[2]
+    R = load(outdir, a.bpls, "ridge")[2] if tilt is None else None
+    run = Run(outdir, bpls=a.bpls, units="ion")
+    sh = Sheet(run, tilt)
+    points, off = crossing_points(run, sh, P, R)
+    run, sh, Q = load(outdir, a.bpls, "crossing", tilt, points)
+    t, Y = np.array([p["t"] for p in P]), unwrapped(run, sh, points)
+    late = t >= a.tform
+    good = late & np.isfinite(points).all(axis=1)
+    if good.sum() < 2:
+        sys.exit(f"{outdir}: no crossing points after t = {a.tform:g}/Omega_ci (--tform)")
+    blocks = max(3, round((t[-1] - a.tform) / BLOCK))
+    block = lambda v: np.clip(((v - a.tform) / (t[-1] - a.tform) * blocks).astype(int), 0, blocks - 1)  # noqa: E731
+    out = dict(run=run, sh=sh, t=t, points=points, Y=Y, off=off, late=late, blocks=blocks, ions=None, energetic=None)
+
+    def add_up(v, when, shape):  # sums over every block and sheet, in the bins of the tables
+        total = np.zeros((blocks, 2, PLACES) + shape)
+        np.add.at(total, when, v)
+        return total
+
+    use = np.flatnonzero(good)
+    coarse = lambda v: v.reshape((2, PLACES, FINE) + v.shape[2:]).sum(axis=2)  # noqa: E731
+    out["maps"] = np.sum([Q[i]["maps"] for i in use], axis=0, dtype=float)
+    out["front"] = np.sum([[Q[i]["front"], Q[i]["rows"]] for i in use], axis=0)
+    for name, shape in (("behind", (len(SUMS),)), ("front", ()), ("rows", ())):
+        out[f"{name} by block"] = add_up(np.array([coarse(Q[i][name]) for i in use]), block(t[use]), shape)
+
+    if run.files["particles"]:
+        import acceleration
+        with ProcessPoolExecutor(4) as pool:
+            r = acceleration.load(os.path.abspath(outdir), pool, None, with_y=True)
+        known = np.isfinite(Y).all(axis=1)
+        out["energetic"] = energetic_map(run, r, t[known], points[known], Y[known], a.tform)
+        out["followed"] = r["followed"]
+        if r["followed"]:
+            f = first_meetings(run, r, t[known], Y[known], a.tform)
+            counts = np.zeros((1 + len(f["did"]), blocks, 2, PLACES))
+            at = (block(f["t"]), f["sheet"], f["place"])
+            for c, did in enumerate((np.ones(len(f["t"]), bool), *f["did"])):
+                np.add.at(counts[c], tuple(v[did] for v in at), 1)
+            out["ions"] = counts
+        del r
+    return out
+
+
+def by_place(C):
+    """The columns of the tables of cmd_crossing, as (name, ratio()): first those of the fields,
+    then those of the ions."""
+    both = lambda num, den: ratio(num.reshape(-1, PLACES), den.reshape(-1, PLACES))  # noqa: E731
+    di, own = C["run"].di, {name: C["behind by block"][..., c] for c, name in enumerate(SUMS)}
+    fields = [("front less its mean [d_i]", both(C["front by block"] / di, C["rows by block"]))]
+    fields += [(lab, both(own[key], own[weight(key)])) for key, lab in
+               (("n2", "n_i / n0"), ("B", "B / B0"), ("Vx", "V_x / v_p"), ("Vy", "V_y / v_p"), ("Vz", "V_z / v_p"), ("T2", "T_i / T0"), ("T1", "T_e / T0"))]
+    ions = []
+    if C["ions"] is not None:
+        ions = [(lab, both(100 * C["ions"][c], C["ions"][0])) for c, lab in
+                enumerate(("left the front upstream [%]", "twice or more [%]", "three times or more [%]",
+                           f"above {ENERGETIC:g} E_p [%]", f"above {ENERGETIC:g} E_p, shock frame [%]"), 1)]
+    return fields, ions
+
+
+def crossing_tables(C):
+    """by_place() as two markdown tables: a row for every bin, for all together, and for chi^2."""
+    fields, ions = by_place(C)
+    d = (np.arange(PLACES) + 0.5 - PLACES / 2) * 0.5 * height(C["run"])[1] / PLACES / C["run"].di
+    out = []
+    for columns in (fields, ions):
+        if not columns:
+            continue
+        number = [f"{n:.0f}" for n in C["ions"][0].sum(axis=(0, 1))] if columns is ions else None
+        digits = 1 if columns is ions else 2
+        pm = lambda v, e: f"{v:.{digits}f} ± {e:.{digits}f}"  # noqa: E731
+        rows = [[f"{d[j]:+.1f}"] + ([number[j]] if number else []) + [pm(v[j], e[j]) for _, (v, e, *_) in columns] for j in range(PLACES)]
+        rows.append(["all"] + ([f"{C['ions'][0].sum():.0f}"] if number else []) + [pm(v, e) for _, (_, _, v, e, _) in columns])
+        rows.append(["χ²"] + ([""] if number else []) + [f"{chi2:.1f}" for *_, (*_, chi2) in columns])
+        out.append(table(["distance along y [d_i]"] + (["ions"] if number else []) + [name for name, _ in columns], rows))
+    return out
+
+
+def cmd_crossing(a):
+    run = Run(a.outdir, bpls=a.bpls, units="ion")
+    sh = Sheet(run)
+    if not (sh.tilted and run.piston):
+        sys.exit("crossing: needs a run with tilted sheets and a piston")
+    runs = [("with the sheets", read_crossing(a.outdir, a))]
+    if a.control:
+        if Sheet(Run(a.control, bpls=a.bpls, units="ion")).on:
+            sys.exit("crossing: --control takes a run without sheets")
+        runs.append(("control: no sheets, where they would meet the front", read_crossing(a.control, a, sh.tilt)))
+    C = runs[0][1]
+    t, late = C["t"], C["late"]
+
+    lines = [f"# Where the sheets meet the front: {os.path.basename(run.outdir)}", "",
+             f"Sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e apart, L = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, Bg = {run.a('setup.Bg', 0.0):g} B0, "
+             f"ppc0 = {run.a('particles.ppc0'):g}. Outputs from t = {a.tform:g}/Ω_ci on, to {t[-1]:.1f}.", ""]
+    rows = []
+    for name, c in runs:
+        m = c["late"]
+        v_front = np.polyfit(c["t"][m], c["points"][m, 0], 1)[0]
+        for k in (0, 1):
+            g = m & np.isfinite(c["Y"][:, k])
+            slope = np.polyfit(c["t"][g], c["Y"][g, k], 1)[0] if g.sum() > 2 else np.nan
+            rows.append([name.split(":")[0], ("+1", "−1")[k], f"{g.sum()} of {m.sum()}", f"{slope * run.wci / run.vp:.3f}",
+                         f"{-v_front * sh.c / sh.s * run.wci / run.vp:.3f}", f"{np.nanstd(c['off'][m, k]):.2f}, {np.nanmax(np.abs(c['off'][m, k])):.2f}"])
+    lines += table(["", "sheet p", "outputs with a crossing point", "its speed along y [v_p]", "−(speed of the front) cot(tilt)",
+                    "null from its loaded place there, rms and largest [d_e]"], rows)
+    lines += ["", f"Crossing point: where the null line of a sheet, followed from upstream, reaches the front of its row (`shock`). Distances along y are from the "
+              f"nearest one. Fields: {BEHIND_DI[0]:g} to {BEHIND_DI[1]:g} d_i behind the front of each row. B_x, B_y, V_z and J_z of the sheet with p = −1 are "
+              f"turned around: the two are mirror images (z → −z). Errors: from the scatter between {C['blocks']} blocks of time and the two sheets; those of the bins are of their "
+              "difference from all together. χ² of that difference, per degree of freedom: about 1 where the bins differ only by their errors.", ""]
+    if C["ions"] is not None:
+        lines += ["Ions: those of the group shock (`acceleration.py`), by where they first met the front, and the share of them that later left it upstream, and that "
+                  f"reached {ENERGETIC:g} E_p in the upstream frame or in that of the shock. Those that met it late have had less time.", ""]
+    elif C["energetic"] is not None:
+        lines += ["The ions have no number or no label: they are not followed.", ""]
+    for name, c in runs:
+        for part in crossing_tables(c):
+            lines += [f"{name[0].upper() + name[1:]}:", ""] + part + [""]
+    write(a.out, "crossing", lines)
+    plot_crossing(a, runs)
+
+
+def plot_crossing(a, runs):
+    plt = style()
+    C = runs[0][1]
+    run, sh, di = C["run"], C["sh"], C["run"].di
+    half = 0.25 * height(run)[1] / di
+    own = {name: C["maps"][..., c].sum(axis=0) for c, name in enumerate(SUMS)}
+    maps = [("n2", "$n_i/n_0$", "blue", (0, 5)), ("B", "$|B|/B_0$", "blue", (0, 3)), ("Vx", "$V_x/v_p$", "blue", (0, 1.2)),
+            ("Vz", "$pV_z/v_p$", "diverging", (-0.3, 0.3)), ("T2", "$T_i/T_0$", "blue", None), ("T1", "$T_e/T_0$", "blue", None),
+            ("Jz", "$pJ_z$ $[10^{-3}\\,q_0 n_0 c]$", "diverging", (-20, 20)), ("E", f"ions above {ENERGETIC:g} $E_p$ $[10^{{-3}}\\,n_0]$", "blue", None)]
+    fig = plt.figure(figsize=(14, 13), layout="constrained")
+    top, bottom = fig.subfigures(2, 1, height_ratios=(8.5, 4))
+    axes = top.subplots(2, 4, sharex=True, sharey=True)
+    y = (np.arange(PLACES * FINE) + 0.5) / (PLACES * FINE) * 2 * half - half
+    line = C["front"][0].sum(axis=0) / np.maximum(C["front"][1].sum(axis=0), 1) / di
+    for ax, (key, name, cm, lim) in zip(axes.flat, maps):
+        if key == "E":
+            v = 1e3 * C["energetic"].mean(axis=0) if C["energetic"] is not None else np.full((len(y), C["maps"].shape[2]), np.nan)
+        else:
+            v = own[key] / np.maximum(own[weight(key)], 1e-30) * (1e3 if key == "Jz" else 1.0)
+        v = np.where(own["cells"] > 0, v, np.nan)
+        lim = lim or (0, max(np.nanpercentile(v, 99.5), 1e-3) if np.isfinite(v).any() else 1)
+        im = ax.imshow(v, origin="lower", aspect="auto", interpolation="nearest", cmap=cmap(cm), vmin=lim[0], vmax=lim[1], extent=[-REACH_DI, REACH_DI, -half, half])
+        ax.plot(line, y, color=INK, lw=1.0)
+        if sh.tilt < 90:
+            far = min(REACH_DI, half * sh.s / sh.c)
+            ax.plot([0, far], [0, -far * sh.c / sh.s], color=INK, lw=0.9, ls=(0, (4, 3)))
+        else:
+            ax.plot([0, REACH_DI], [0, 0], color=INK, lw=0.9, ls=(0, (4, 3)))
+        ax.set_title(name)
+        ax.grid(False)
+        top.colorbar(im, ax=ax, pad=0.02).outline.set_visible(False)
+    for ax in axes[1]:
+        ax.set_xlabel(r"$x - x_{front}$ $[d_i]$")
+    for ax in axes[:, 0]:
+        ax.set_ylabel(r"$y - y_{cross}$ $[d_i]$")
+    top.suptitle(f"{os.path.basename(run.outdir)}: mean around the crossing points (line: front, dashed: null line as loaded)",
+                 x=0.01, ha="left", fontsize=11)
+    ax = bottom.subplots(1, 3)
+    for (_, c), ls, name in zip(runs, ("-", (0, (4, 2))), ("", ", no sheets")):
+        fields, ions = by_place(c)
+        d = (np.arange(PLACES) + 0.5 - PLACES / 2) * 0.5 * height(c["run"])[1] / PLACES / c["run"].di
+        fields = dict((lab.split(" ")[0], v) for lab, v in fields)
+        for axis, curves in ((ax[0], [(fields["front"], BLUE, "front less its mean $[d_i]$")]),
+                             (ax[1], [(fields[key], colour, lab) for key, colour, lab in (("n_i", BLUE, "$n_i/n_0$"), ("B", ORANGE, "$|B|/B_0$"))]),
+                             (ax[2], [(v, colour, lab) for (_, v), colour, lab in
+                                      zip(ions, (BLUE, ORANGE, AQUA, INK), ("left the front upstream", "twice or more", "three times or more", f"above {ENERGETIC:g} $E_p$"))])):
+            for (v, e, *_), colour, lab in curves:
+                axis.errorbar(d, v, e, color=colour, ls=ls, lw=1.3, marker="o", ms=3, capsize=2, label=lab + name)
+    ax[0].set_title("Front")
+    ax[1].set_title(f"{BEHIND_DI[0]:g} to {BEHIND_DI[1]:g} $d_i$ behind the front")
+    ax[2].set_title("Ions by where they first met the front [%]")
+    if C["ions"] is not None:
+        ax[2].set_yscale("symlog", linthresh=0.1)
+        ax[2].set_ylim(0, 10 * max(ax[2].get_ylim()[1], 1))  # room for the legend
+    for axis in ax:
+        axis.axvline(0, color=INK2, lw=0.8)
+        axis.set_xlabel(r"$y - y_{cross}$ $[d_i]$")
+        if axis.lines and axis.get_legend_handles_labels()[0]:
+            axis.legend(ncol=2)
+    path = os.path.join(a.out, "crossing.png")
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    print(f"wrote {path}")
+
+
+# --------------------------------------------------------------------------- #
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("equilibrium", "shock", "tearing"))
+    p.add_argument("command", choices=("equilibrium", "shock", "tearing", "crossing"))
     p.add_argument("outdir", help="simulation output folder (holds fields/)")
-    p.add_argument("--control", default=None, help="output folder of the run without the sheet (tearing: without the piston)")
+    p.add_argument("--control", default=None, help="output folder of the run without the sheet (tearing: without the piston; for tilted sheets: crossing only)")
     p.add_argument("--out", default=None, help="where to write (default: the folder above OUTDIR)")
     p.add_argument("--tavg", type=float, default=1.0, help="equilibrium: averaging time [1/Omega_ci]")
-    p.add_argument("--tform", type=float, default=2.0, help="shock: formed after this time [1/Omega_ci]")
+    p.add_argument("--tform", type=float, default=2.0, help="shock, crossing: formed after this time [1/Omega_ci]")
     p.add_argument("--tsettle", type=float, default=1.0,
                    help="shock: speed after the sheet from this long after the front left it [1/Omega_ci]")
     p.add_argument("--tlate", type=float, default=2.0,
                    help="shock: downstream averages from this long after the front left the sheet [1/Omega_ci]")
     p.add_argument("--times", type=float, nargs="+", default=None, help="tearing: times of the maps [1/Omega_ci]")
-    p.add_argument("--half", type=float, default=5.0, help="tearing: half-width of the maps in x [d_i]")
+    p.add_argument("--half", type=float, default=5.0, help="tearing: half-width of the maps in x [d_i] (tilted sheets: how far they go ahead of the front)")
     p.add_argument("--nmax", type=float, default=6.0, help="tearing: density range of the maps [n0]")
     p.add_argument("--jmax", type=float, default=60.0, help="tearing: current range of the maps [1e-3 q0 n0 c]")
     p.add_argument("--dA", type=float, default=5.0, help="tearing: flux between the drawn field lines [B0 d_e]")
@@ -1148,7 +2092,7 @@ def main():
     a = p.parse_args()
     a.out = a.out or os.path.dirname(os.path.abspath(a.outdir.rstrip("/")))
     os.makedirs(a.out, exist_ok=True)
-    {"equilibrium": cmd_equilibrium, "shock": cmd_shock, "tearing": cmd_tearing}[a.command](a)
+    {"equilibrium": cmd_equilibrium, "shock": cmd_shock, "tearing": cmd_tearing, "crossing": cmd_crossing}[a.command](a)
 
 
 if __name__ == "__main__":

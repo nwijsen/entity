@@ -5,8 +5,11 @@
 #include "global.h"
 
 #include "arch/kokkos_aliases.h"
+#include "arch/mpi_aliases.h"
 #include "traits/pgen.h"
 #include "utils/error.h"
+#include "utils/formatting.h"
+#include "utils/log.h"
 #include "utils/numeric.h"
 
 #include "archetypes/energy_dist.h"
@@ -23,25 +26,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 /*
- * Shock driven by a piston into a magnetised plasma that holds a current sheet.
+ * Shock driven by a piston into a magnetised plasma that holds current sheets.
  *
  *   x_min                                  x_cs                   x_max
  *   |  piston -->    downstream  | shock --> |       upstream          |
  *   |    |||:::::::::::::::::::::|...........||.......................|
  *                                  B_y = -B0      B_y = +B0
  *
- * pgens/shock_piston (piston, moving window, MATCH layer, refresh band, restart
- * guard: see its header) with an upstream that depends on position. The initial
- * state, the MATCH target at x_max, the fields and particles of every new
- * window slab and the refresh band all take it from struct Upstream.
+ * pgens/shock_piston (piston, moving window, MATCH layer, refresh band, stopped
+ * ions, restart guard, seed: see its header) with an upstream that depends on
+ * position. The initial state, the MATCH target at x_max, the fields and particles
+ * of every new window slab and the refresh band all take it from struct Upstream.
+ *
+ * Every slab brings a random number of Harris pairs. The lines "Harris pairs" in
+ * <name>.info add them up, so that the particle number can be checked exactly.
  *
  * setup.csheet_geometry:
  * - "facing": sheet plane normal along x, centred at x_cs, facing the shock.
+ * - "tilted": a pair of sheets whose normal is at the angle setup.tilt to x, with
+ *             the reversing field in the x-y plane (2D and 3D, see below).
  * - "none":   no sheet, the uniform upstream of shock_piston (control run).
  *
  * Equilibrium: a Harris sheet in a uniform background at rest,
@@ -65,19 +74,46 @@
  * The background carries no current, and B_z along the current exerts no force
  * on it, so both leave the equilibrium exact (for V_s << c).
  *
+ * Tilted sheets have the same equilibrium along their normal (c, s, 0), where
+ * c = cos(tilt), s = sin(tilt) and 0 < tilt <= 90 deg (90: sheets along x):
+ *
+ *   S = (x - x_cs) c + y s,    m = floor(S / D),    u = S - (m + 1/2) D,
+ *   B = p Bmag tanh(u / L) (-s, c, 0) + (0, 0, Bg),    p = +1 (even m), -1 (odd m),
+ *   n = n0 + n_cs sech^2(u / L),    J_z and the drifts have the sign p.
+ *
+ * y is periodic and its height holds one pair of opposite polarity p, so the
+ * sheets are D = L_y s / 2 apart along their normal. Beyond them B is at
+ * theta_Bn from the shock normal, cos(theta_Bn) = s Bmag / sqrt(Bmag^2 + Bg^2).
+ * B_x and B_y are taken from A_z = -p Bmag L ln cosh(u / L) at the cell corners,
+ * i.e. tanh is averaged over each cell face: div B = 0 then holds on the grid.
+ *
  * Conventions as in shock_piston: electrons are species 1 and ions species 2,
  * temperature = kT_e / (m_e c^2), temperature_ratio = T_i / T_e (background and
  * sheet). Bmag and Bg are in B0; n_cs is in n0 and, like ppc0, counts both
- * species. README.md has the tests, and what a sheet along x would need.
+ * species. README.md has the tests.
  */
 
 namespace user {
   using namespace ntt;
 
+  // sum over all MPI ranks, in place
+  template <typename T>
+  void SumOverRanks([[maybe_unused]] T* values, [[maybe_unused]] std::size_t n) {
+#if defined(MPI_ENABLED)
+    MPI_Allreduce(MPI_IN_PLACE,
+                  values,
+                  static_cast<int>(n),
+                  mpi::get_type<T>(),
+                  MPI_SUM,
+                  MPI_COMM_WORLD);
+#endif
+  }
+
   // geometry of the current sheet (setup.csheet_geometry)
   enum class CSheet : uint8_t {
-    none,  // no sheet: uniform field at angles Btheta, Bphi (shock_piston)
-    facing // normal along x: the sheet faces the shock
+    none,   // no sheet: uniform field at angles Btheta, Bphi (shock_piston)
+    facing, // normal along x: the sheet faces the shock
+    tilted  // pair of sheets with the normal at an angle to x
   };
 
   /*
@@ -92,8 +128,11 @@ namespace user {
     @param bphi: azimuthal angle of B around x (0 -> B in x-z plane) [deg];
                  for the facing sheet the direction of B beyond the sheet
     @param bguide: uniform field along z, added to the above [B0]
-    @param x_cs: centre of the sheet
+    @param x_cs: centre of the sheet; shifts tilted sheets along x
     @param width: half-thickness L of the sheet
+    @param tilt: angle between the normal of tilted sheets and x [deg]
+    @param height: extent of the box in y, which holds a pair of tilted sheets
+    @param dx: cell size
   */
   template <Dimension D>
   struct Upstream {
@@ -103,18 +142,29 @@ namespace user {
              real_t bphi,
              real_t bguide,
              real_t x_cs,
-             real_t width)
+             real_t width,
+             real_t tilt,
+             real_t height,
+             real_t dx)
       : geometry { geometry }
       , Bmag { bmag }
       , Btheta { btheta * static_cast<real_t>(convert::deg2rad) }
       , Bphi { bphi * static_cast<real_t>(convert::deg2rad) }
       , Bg { bguide }
       , x_cs { x_cs }
-      , L { width } {}
+      , L { width }
+      , c { static_cast<real_t>(std::cos(tilt * convert::deg2rad)) }
+      , s { static_cast<real_t>(std::sin(tilt * convert::deg2rad)) }
+      , spacing { static_cast<real_t>(
+          0.5 * height * std::sin(tilt * convert::deg2rad)) }
+      , half_dx { HALF * dx } {}
 
-    Inline auto bx1(const coord_t<D>&) const -> real_t {
+    Inline auto bx1(const coord_t<D>& x) const -> real_t {
       if (geometry == CSheet::facing) {
         return ZERO;
+      }
+      if (geometry == CSheet::tilted) {
+        return -s * Bmag * Reversal(x, s * half_dx);
       }
       return Bmag * math::cos(Btheta);
     }
@@ -123,11 +173,14 @@ namespace user {
       if (geometry == CSheet::facing) {
         return SIGN(Bphi) * Bmag * math::tanh((x[0] - x_cs) / L);
       }
+      if (geometry == CSheet::tilted) {
+        return c * Bmag * Reversal(x, c * half_dx);
+      }
       return Bmag * math::sin(Btheta) * math::sin(Bphi);
     }
 
     Inline auto bx3(const coord_t<D>&) const -> real_t {
-      if (geometry == CSheet::facing) {
+      if (geometry != CSheet::none) {
         return Bg;
       }
       return Bmag * math::sin(Btheta) * math::cos(Bphi) + Bg;
@@ -150,17 +203,55 @@ namespace user {
       if (geometry == CSheet::facing) {
         return ONE / SQR(math::cosh((x[0] - x_cs) / L));
       }
+      if (geometry == CSheet::tilted) {
+        real_t polarity;
+        return ONE / SQR(math::cosh(NearestTilted(x, polarity) / L));
+      }
       return ZERO;
     }
 
     // sign of the current J_z it carries
-    Inline auto current_sign(const coord_t<D>&) const -> real_t {
+    Inline auto current_sign(const coord_t<D>& x) const -> real_t {
+      if (geometry == CSheet::tilted) {
+        real_t polarity;
+        NearestTilted(x, polarity);
+        return polarity;
+      }
       return SIGN(Bphi);
     }
 
   private:
     const CSheet geometry;
     const real_t Bmag, Btheta, Bphi, Bg, x_cs, L;
+    // tilted sheets: normal (c, s, 0), distance D between two of them
+    const real_t c, s, spacing;
+    const real_t half_dx;
+
+    // distance u from the centre of the nearest tilted sheet along its normal,
+    // and the polarity p of that sheet
+    Inline auto NearestTilted(const coord_t<D>& x, real_t& polarity) const -> real_t {
+      if constexpr (D != Dim::_1D) {
+        const auto along_normal = (x[0] - x_cs) * c + x[1] * s;
+        const auto m            = math::floor(along_normal / spacing);
+        polarity = (m == TWO * math::floor(HALF * m)) ? ONE : -ONE;
+        return along_normal - (m + HALF) * spacing;
+      } else {
+        polarity = ONE;
+        return ZERO;
+      }
+    }
+
+    // p tanh(u / L), averaged over a cell face that reaches from u - d to u + d:
+    //   (L / 2d) ln[cosh((u + d) / L) / cosh((u - d) / L)]
+    //     = (L / d) atanh[tanh(u / L) tanh(d / L)]
+    Inline auto Reversal(const coord_t<D>& x, real_t d) const -> real_t {
+      real_t     polarity;
+      const auto tanh_u = math::tanh(NearestTilted(x, polarity) / L);
+      if (d == ZERO) {
+        return polarity * tanh_u;
+      }
+      return polarity * (L / d) * math::atanh(tanh_u * math::tanh(d / L));
+    }
   };
 
   // density of the Harris population, as arch::InjectNonUniform wants it
@@ -258,9 +349,9 @@ namespace user {
     // magnetic field
     const real_t Bmag, Btheta, Bphi, Bg;
     // current sheet: geometry, centre, half-thickness L, peak density of the
-    // Harris population (both species, [n0])
+    // Harris population (both species, [n0]), angle between normal and x [deg]
     const CSheet csheet;
-    const real_t x_cs, L_cs, n_cs;
+    const real_t x_cs, L_cs, n_cs, tilt;
     // upstream fields and Harris population as a function of position
     Upstream<D>  init_flds;
     // moving window following the piston
@@ -273,6 +364,16 @@ namespace user {
     // band at the inner edge of the MATCH layer in which the plasma gets
     // new momenta at every shift (window only; see DefaultRefreshWidth)
     const real_t  refresh_width;
+    // leave one electron-ion pair out of the next slab for every ion from the
+    // shock that the band stops
+    const bool    compensate_stopped_ions;
+    // ions still to be compensated, per row of cells along x (in the subdomain
+    // that gets the slab)
+    array_t<int*> stopped_ions;
+    // for the log: their number, and the pairs left out and the Harris pairs that
+    // came in since `count_start`, the start or restart of the run
+    npart_t       ions_waiting { 0 }, pairs_left_out { 0 }, harris_pairs { 0 };
+    simtime_t     count_start { -1.0 };
     // window shift [cells]: equal to the ghost-zone width, so that MPI
     // subdomains split along x can be shifted with their ghost cells
     static constexpr int window_shift { static_cast<int>(N_GHOSTS) };
@@ -302,11 +403,27 @@ namespace user {
       , Bg { params.template get<real_t>("setup.Bg", ZERO) }
       , csheet { PickGeometry(
           params.template get<std::string>("setup.csheet_geometry", "facing")) }
-      , x_cs { csheet == CSheet::none ? ZERO
-                                      : params.template get<real_t>("setup.x_cs") }
+      , x_cs { csheet == CSheet::facing
+                 ? params.template get<real_t>("setup.x_cs")
+                 : (csheet == CSheet::tilted
+                      ? params.template get<real_t>("setup.x_cs", ZERO)
+                      : ZERO) }
       , L_cs { params.template get<real_t>("setup.L", IonSkinDepth()) }
       , n_cs { params.template get<real_t>("setup.n_cs", ONE) }
-      , init_flds { csheet, Bmag, Btheta, Bphi, Bg, x_cs, L_cs }
+      , tilt { csheet == CSheet::tilted
+                 ? params.template get<real_t>("setup.tilt")
+                 : ZERO }
+      , init_flds { csheet,
+                    Bmag,
+                    Btheta,
+                    Bphi,
+                    Bg,
+                    x_cs,
+                    L_cs,
+                    tilt,
+                    metadomain.mesh().extent(in::x2).second -
+                      metadomain.mesh().extent(in::x2).first,
+                    dx0 }
       , moving_window { params.template get<bool>("setup.moving_window", false) }
       , match_width { params.contains("grid.boundaries.match.ds")
                         ? params.template get<boundaries_t<real_t>>(
@@ -317,6 +434,10 @@ namespace user {
                         metadomain.mesh().flds_bc()[0].second == FldsBC::MATCH }
       , refresh_width { params.template get<real_t>("setup.refresh_width",
                                                     DefaultRefreshWidth()) }
+      , compensate_stopped_ions { params.template get<bool>(
+          "setup.compensate_stopped_ions",
+          false) }
+      , stopped_ions { "stopped_ions", metadomain.mesh().n_active(in::x2) }
       , window_lag { params.template get<int>(
           "setup.window_lag",
           static_cast<int>(N_GHOSTS) + 1 +
@@ -357,18 +478,54 @@ namespace user {
                      "shock_csheet: setup.refresh_width needs the moving window "
                      "and a MATCH layer at x_max",
                      HERE);
+      raise::ErrorIf(compensate_stopped_ions and
+                       (refresh_width == ZERO or D == Dim::_3D),
+                     "shock_csheet: setup.compensate_stopped_ions is for 1D and 2D "
+                     "and needs the refresh band (moving window, MATCH layer at "
+                     "x_max, setup.refresh_width > 0)",
+                     HERE);
+      raise::ErrorIf(params.contains("setup.downstream_length"),
+                     "shock_csheet: only shock_piston can cut the downstream: remove "
+                     "setup.downstream_length",
+                     HERE);
+      raise::ErrorIf(csheet != CSheet::tilted and params.contains("setup.tilt"),
+                     "shock_csheet: setup.tilt needs csheet_geometry = \"tilted\"",
+                     HERE);
       if (csheet == CSheet::facing) {
+        CheckHarrisSheet();
         CheckFacingSheet();
+      } else if (csheet == CSheet::tilted) {
+        CheckHarrisSheet();
+        CheckTiltedSheets();
       }
+      SeedDomains();
+    }
+
+    // start the random numbers of the local domains from setup.seed (0: as entity does)
+    void SeedDomains() {
+      const auto seed = params.template get<int>("setup.seed", 0);
+      if (seed == 0) {
+        return;
+      }
+      // upper half of the seed: the lower half tells the domains apart
+      metadomain.runOnLocalDomains([seed](auto& domain) {
+        domain.random_pool() = random_number_pool_t {
+          constant::RandomSeed + (static_cast<std::uint64_t>(seed) << 32) +
+          static_cast<std::uint64_t>(domain.index())
+        };
+      });
     }
 
     static auto PickGeometry(const std::string& name) -> CSheet {
       if (name == "facing") {
         return CSheet::facing;
       }
+      if (name == "tilted") {
+        return CSheet::tilted;
+      }
       raise::ErrorIf(name != "none",
-                     "shock_csheet: setup.csheet_geometry must be \"facing\" or "
-                     "\"none\"",
+                     "shock_csheet: setup.csheet_geometry must be \"facing\", "
+                     "\"tilted\" or \"none\"",
                      HERE);
       return CSheet::none;
     }
@@ -381,10 +538,19 @@ namespace user {
              math::sqrt(TWO * (species.empty() ? 1.0f : species.back().mass()));
     }
 
-    void CheckFacingSheet() const {
+    void CheckHarrisSheet() const {
       raise::ErrorIf(L_cs <= ZERO or n_cs <= ZERO or Bmag <= ZERO,
                      "shock_csheet: setup.L, n_cs and Bmag must be positive",
                      HERE);
+      for (auto s { 0u }; s < 2u; ++s) {
+        raise::ErrorIf(math::abs(HarrisDrift(s)) >= ONE,
+                       "shock_csheet: the sheet is too thin: carrying its current "
+                       "would take drifts faster than light",
+                       HERE);
+      }
+    }
+
+    void CheckFacingSheet() const {
       // no field along x through the sheet: with one, the Harris sheet is not
       // an equilibrium
       raise::ErrorIf(math::abs(Btheta - static_cast<real_t>(90)) >
@@ -413,12 +579,56 @@ namespace user {
                      "keep x_cs at least 5 L from x_min and from x_max (or the "
                      "MATCH layer there)",
                      HERE);
-      for (auto s { 0u }; s < 2u; ++s) {
-        raise::ErrorIf(math::abs(HarrisDrift(s)) >= ONE,
-                       "shock_csheet: the sheet is too thin: carrying its current "
-                       "would take drifts faster than light",
+    }
+
+    void CheckTiltedSheets() const {
+      raise::ErrorIf(D == Dim::_1D,
+                     "shock_csheet: tilted sheets are for 2D and 3D",
+                     HERE);
+      raise::ErrorIf(params.contains("setup.Btheta") or
+                       params.contains("setup.Bphi"),
+                     "shock_csheet: setup.tilt fixes the direction of B: remove "
+                     "setup.Btheta and setup.Bphi (a guide field along z is setup.Bg)",
+                     HERE);
+      raise::ErrorIf(tilt <= ZERO or tilt > static_cast<real_t>(90),
+                     "shock_csheet: setup.tilt must be above 0 and at most 90 deg",
+                     HERE);
+      const auto& mesh = metadomain.mesh();
+      if constexpr (D != Dim::_1D) {
+        raise::ErrorIf(mesh.flds_bc()[1].first != FldsBC::PERIODIC,
+                       "shock_csheet: tilted sheets need a periodic y",
                        HERE);
       }
+      const auto angle   = tilt * convert::deg2rad;
+      const auto height  = static_cast<double>(mesh.extent(in::x2).second -
+                                              mesh.extent(in::x2).first);
+      const auto spacing = 0.5 * height * std::sin(angle);
+      raise::ErrorIf(
+        spacing < 9.999 * static_cast<double>(L_cs),
+        fmt::format("shock_csheet: tilted sheets must be at least 10 L apart, but "
+                    "L_y sin(tilt) / 2 is %.2f L",
+                    spacing / static_cast<double>(L_cs)),
+        HERE);
+      if (mesh.flds_bc()[0].first == FldsBC::PERIODIC) {
+        // along x the sheets then repeat with the box, to within 1e-3 cells
+        const auto length = static_cast<double>(xmax0 - xmin0);
+        const auto pairs  = length * std::cos(angle) / (2.0 * spacing);
+        raise::ErrorIf(
+          std::abs(pairs - std::round(pairs)) * 2.0 * spacing >
+            1e-3 * static_cast<double>(dx0),
+          fmt::format("shock_csheet: with periodic x, L_x cos(tilt) must be a "
+                      "multiple of L_y sin(tilt). The closest setup.tilt is %.6f",
+                      std::atan2(length, std::round(pairs) * height) /
+                        convert::deg2rad),
+          HERE);
+      }
+      info::Print(fmt::format(
+        "tilted current sheets: D = %.2f (%.1f L) apart along their normal, "
+        "theta_Bn = %.2f deg",
+        spacing,
+        spacing / static_cast<double>(L_cs),
+        std::acos(std::sin(angle) * Bmag / std::hypot(Bmag, Bg)) /
+          convert::deg2rad));
     }
 
     // temperature of species s (0: electrons, 1: ions) of the Harris
@@ -446,11 +656,13 @@ namespace user {
     }
 
     // Harris population in `box` (default: the whole domain), on top of the
-    // uniform background
-    void InjectHarris(Domain<S, M>& domain, const boundaries_t<real_t>& box = {}) const {
+    // uniform background. Returns the number of pairs.
+    auto InjectHarris(Domain<S, M>& domain, const boundaries_t<real_t>& box = {}) const
+      -> npart_t {
       if (csheet == CSheet::none) {
-        return;
+        return 0;
       }
+      const auto n_old = domain.species[0].npart();
       arch::InjectNonUniform<S, M, HarrisMomenta<D>, HarrisMomenta<D>, HarrisDensity<D>>(
         params,
         domain,
@@ -460,6 +672,7 @@ namespace user {
         n_cs,
         false,
         box);
+      return domain.species[0].npart() - n_old;
     }
 
     // Default refresh band: 4 window shifts, or more if electrons at 3 times
@@ -576,7 +789,11 @@ namespace user {
         ONE,
         { temperature, temperature_ratio * temperature },
         { 1, 2 });
-      InjectHarris(domain);
+      auto n_harris = InjectHarris(domain);
+      if (csheet != CSheet::none) {
+        SumOverRanks(&n_harris, 1);
+        info::Print(fmt::format("Harris pairs at t = 0.00: %u loaded", n_harris));
+      }
     }
 
     // distance the piston has travelled at time t [physical units]
@@ -615,6 +832,9 @@ namespace user {
       real_t x_piston; // piston position at the start of the timestep
       real_t v_piston; // piston 3-velocity [c]
       bool   enabled;  // false: no piston (setup.piston = false)
+      bool   label;    // the species has a real payload: the time of a particle's
+                       // last reflection off the piston (0: none)
+      real_t time;     // end of the timestep
 
       Inline void operator()(prtlidx_t                        p,
                              const kernel::sr::PusherContext& ctx,
@@ -624,30 +844,55 @@ namespace user {
         if (not enabled) {
           return;
         }
+        if (label and arch::CrossesPiston<M>(p,
+                                             ctx.dt,
+                                             particles,
+                                             metric,
+                                             x_piston,
+                                             v_piston,
+                                             true)) {
+          particles.pld_r(p, 0) = time;
+        }
         // left piston (pushes in +x), all species are massive
         arch::Piston<M>(p, ctx.dt, particles, metric, x_piston, v_piston, true, true);
       }
     };
 
     template <class DOM>
-    auto CustomParticleUpdate(simtime_t time, spidx_t, DOM&) const {
+    auto CustomParticleUpdate(simtime_t time, spidx_t sp, DOM& domain) const {
       if (not piston_enabled) {
-        return CustomPrtlUpdate { ZERO, ZERO, false };
+        return CustomPrtlUpdate { ZERO, ZERO, false, false, ZERO };
       }
       const auto x_p    = PistonPosition(time);
       // stop the piston before it starts, and once it leaves the box
       const auto moving = (static_cast<real_t>(time) >= piston_start) and
                           (moving_window or (x_p < xmax0));
-      return CustomPrtlUpdate { x_p, moving ? piston_velocity : ZERO, true };
+      return CustomPrtlUpdate { x_p,
+                                moving ? piston_velocity : ZERO,
+                                true,
+                                domain.species[sp - 1].npld_r() > 0,
+                                static_cast<real_t>(time) + dt };
     }
 
-    // new momenta from the local upstream distribution for all plasma with
+    // New momenta from the local upstream distribution for all plasma with
     // x_lo <= x < x_hi (positions and particle number are kept): the background
-    // Maxwellian, or the Harris one with its share of the local density
+    // Maxwellian, or the Harris one with its share of the local density. With
+    // compensate_stopped_ions this includes the ions from the shock beyond x_hi
+    // (fast ones can jump over the band), and stopped_ions counts them.
     void Rethermalize(Domain<S, M>& domain, real_t x_lo, real_t x_hi) const {
       const real_t temps[2] = { temperature, temperature_ratio * temperature };
       for (auto s { 0u }; s < 2u; ++s) {
         auto&      species    = domain.species[s];
+        // an ion from the shock is faster than the window, or it would not get
+        // here, and than all thermal ions of both populations
+        const auto count      = compensate_stopped_ions and (s == 1u);
+        const auto hottest    = (csheet == CSheet::none)
+                                  ? temps[s]
+                                  : std::max(temps[s], HarrisTemperature(s));
+        const auto u_shock    = std::max(piston_velocity,
+                                      FIVE * math::sqrt(hottest / species.mass()));
+        const auto stopped    = stopped_ions;
+        const auto labels     = (species.npld_r() > 0);
         const auto maxwellian = arch::energy_dist::Maxwellian<M::Dim, M::CoordType>(
           domain.random_pool(),
           temps[s] / species.mass());
@@ -665,6 +910,7 @@ namespace user {
         auto       ux2      = species.ux2;
         auto       ux3      = species.ux3;
         auto       tag      = species.tag;
+        auto       label    = species.pld_r;
         const auto metric   = domain.mesh.metric;
         Kokkos::parallel_for(
           "RethermalizeBand",
@@ -678,8 +924,15 @@ namespace user {
             coord_t<M::Dim> x_Ph { ZERO };
             x_Ph[0] = metric.template convert<1, Crd::Cd, Crd::Ph>(
               static_cast<real_t>(i1(p)) + static_cast<real_t>(dx1(p)));
-            if (x_Ph[0] < x_lo or x_Ph[0] >= x_hi) {
+            const auto from_shock = count and (ux1(p) > u_shock);
+            if (x_Ph[0] < x_lo or (x_Ph[0] >= x_hi and not from_shock)) {
               return;
+            }
+            if (from_shock) {
+              Kokkos::atomic_add(&stopped((M::Dim == Dim::_1D) ? 0 : i2(p)), 1);
+              if (labels) {
+                label(p, 0) = ZERO; // upstream plasma from now on
+              }
             }
             if constexpr (M::Dim != Dim::_1D) {
               x_Ph[1] = metric.template convert<2, Crd::Cd, Crd::Ph>(
@@ -709,36 +962,45 @@ namespace user {
       }
     }
 
-    void CustomPostStep(timestep_t, simtime_t time, Domain<S, M>& domain) {
-      DampTransverseMeanE(domain);
-      if (not moving_window) {
-        return;
-      }
-      // the box must sit where WindowCells puts it. After a restart with a
-      // different window_lag (or current_filters / shape order, which set its
-      // default) it would not, and the piston would be placed inside the
-      // plasma. A real mismatch is a whole number of shifts; the box edges
-      // only drift by single-precision round-off.
-      raise::ErrorIf(
-        std::abs(static_cast<double>(metadomain.mesh().extent(in::x1).first) -
-                 static_cast<double>(xmin0) -
-                 static_cast<double>(WindowCells(time)) * static_cast<double>(dx0)) >
-          0.5 * static_cast<double>(window_shift) * static_cast<double>(dx0),
-        "shock_csheet: the window position does not match setup.window_lag. "
-        "A restart reads [setup] from the checkpoint's meta-*.toml: set "
-        "window_lag there to the run's value",
-        HERE);
-      // the step just taken moved the piston to x_p(time + dt)
-      const auto shift = WindowCells(time + static_cast<simtime_t>(dt)) -
-                         WindowCells(time);
-      if (shift <= 0) {
-        return;
-      }
-      raise::ErrorIf(shift != window_shift,
-                     "shock_csheet: piston moved more than one window shift "
-                     "in a single step",
-                     HERE);
+    // Take one pair out of the slab just injected (the particles from n_old on) for
+    // every ion in stopped_ions, in the same row. The electron and the ion of a pair
+    // are at the same place, so this leaves no charge. Background and Harris pairs
+    // count alike, since the band draws all momenta anew from their local mixture.
+    // Ions for which a row has too few pairs wait for the next slab. Returns the
+    // number of pairs.
+    auto LeaveOutPairs(Domain<S, M>& domain, const npart_t (&n_old)[2]) const
+      -> npart_t {
+      const auto n_e     = n_old[0];
+      const auto n_i     = n_old[1];
+      auto       tag_e   = domain.species[0].tag;
+      auto       tag_i   = domain.species[1].tag;
+      const auto i2      = domain.species[1].i2;
+      const auto stopped = stopped_ions;
+      const auto n_rows  = static_cast<int>(domain.mesh.n_active(in::x2));
+      npart_t    left_out { 0 };
+      Kokkos::parallel_reduce(
+        "LeaveOutPairs",
+        CreateParticleRangePolicy<Dim::_1D>({ 0 },
+                                            { domain.species[1].npart() - n_i }),
+        Lambda(prtlidx_t p, npart_t & n) {
+          // round-off can put a new ion on the upper edge, in row n_rows
+          const auto row = (M::Dim == Dim::_1D) ? 0 : i2(n_i + p) % n_rows;
+          if (Kokkos::atomic_fetch_add(&stopped(row), -1) > 0) {
+            tag_e(n_e + p)  = ParticleTag::dead;
+            tag_i(n_i + p)  = ParticleTag::dead;
+            n              += 1;
+          }
+        },
+        left_out);
+      Kokkos::parallel_for(
+        "KeepWaitingIons",
+        CreateRangePolicy<Dim::_1D>({ 0 }, { domain.mesh.n_active(in::x2) }),
+        Lambda(cellidx_t j) { stopped(j) = math::max(stopped(j), 0); });
+      return left_out;
+    }
 
+    // move the box ahead by window_shift cells
+    void ShiftWindow(Domain<S, M>& domain) {
       // all plasma is ahead of the piston, i.e. beyond the cells that are
       // about to be dropped; remove anything left there just in case, so
       // that no live particle ends up outside the box
@@ -801,12 +1063,25 @@ namespace user {
         const auto edge = metadomain.mesh().extent(in::x1).second - match_width;
         Rethermalize(domain, edge, edge + refresh_width);
       }
+      if (compensate_stopped_ions) {
+        // the band need not be in the subdomain that gets the slab
+        auto stopped_h = Kokkos::create_mirror_view(stopped_ions);
+        Kokkos::deep_copy(stopped_h, stopped_ions);
+        SumOverRanks(stopped_h.data(), stopped_h.size());
+        ions_waiting = 0;
+        for (auto j { 0u }; j < stopped_h.size(); ++j) {
+          ions_waiting += static_cast<npart_t>(stopped_h(j));
+          stopped_h(j)  = at_xmax ? stopped_h(j) : 0;
+        }
+        Kokkos::deep_copy(stopped_ions, stopped_h);
+      }
 
       // new slab: fresh plasma at rest. InjectUniform injects
       // floor(ppc * cells) particles, so a little slack keeps round-off in
       // the slab width from dropping one (of 192 per species and slab in
       // shock_csheet_window.toml: 0.5% too little plasma in every slab).
       // A workaround for entity's injector: drop it if that rounds instead.
+      npart_t n_pairs[2] = { 0, 0 }; // left out for stopped ions, and Harris pairs
       if (at_xmax) {
         real_t ncol = HALF * params.template get<real_t>("particles.ppc0");
         for (auto d { 1u }; d < static_cast<unsigned int>(M::Dim); ++d) {
@@ -821,6 +1096,8 @@ namespace user {
             slab.push_back(Range::All);
           }
         }
+        const npart_t n_old[2] = { domain.species[0].npart(),
+                                   domain.species[1].npart() };
         arch::InjectUniformMaxwellians<S, M>(
           params,
           domain,
@@ -834,7 +1111,88 @@ namespace user {
         // the Harris population is loaded cell by cell: half a cell inside the
         // slab again, for the same reason as above
         slab[0].first = x_edge - slab_dx + HALF * dx0;
-        InjectHarris(domain, slab);
+        n_pairs[1]    = InjectHarris(domain, slab);
+        // the injectors keep the labels of the slots they reuse
+        for (auto s { 0u }; s < 2u; ++s) {
+          auto& species = domain.species[s];
+          if (species.npld_r() > 0) {
+            auto label = species.pld_r;
+            Kokkos::parallel_for(
+              "ClearLabels",
+              CreateParticleRangePolicy<Dim::_1D>({ n_old[s] }, { species.npart() }),
+              Lambda(prtlidx_t p) { label(p, 0) = ZERO; });
+          }
+        }
+        if (compensate_stopped_ions) {
+          n_pairs[0] = LeaveOutPairs(domain, n_old);
+        }
+      }
+      SumOverRanks(n_pairs, 2);
+      ions_waiting   -= n_pairs[0];
+      pairs_left_out += n_pairs[0];
+      harris_pairs   += n_pairs[1];
+    }
+
+    void CustomPostStep(timestep_t, simtime_t time, Domain<S, M>& domain) {
+      DampTransverseMeanE(domain);
+      if (not moving_window) {
+        return;
+      }
+      const auto first_step = (count_start < 0.0);
+      if (first_step) {
+        count_start = time;
+        if (params.template get<bool>("checkpoint.is_resuming")) {
+          // a checkpoint of a run with load balancing makes entity build new domains,
+          // which start from its own seed
+          SeedDomains();
+        }
+      }
+      // the box must sit where WindowCells puts it. After a restart with a
+      // different window_lag (or current_filters / shape order, which set its
+      // default) it would not, and the piston would be placed inside the
+      // plasma. A real mismatch is a whole number of shifts; the box edges
+      // only drift by single-precision round-off.
+      raise::ErrorIf(
+        std::abs(static_cast<double>(metadomain.mesh().extent(in::x1).first) -
+                 static_cast<double>(xmin0) -
+                 static_cast<double>(WindowCells(time)) * static_cast<double>(dx0)) >
+          0.5 * static_cast<double>(window_shift) * static_cast<double>(dx0),
+        "shock_csheet: the window position does not match setup.window_lag. "
+        "A restart reads [setup] from the checkpoint's meta-*.toml: set "
+        "window_lag there to the run's value",
+        HERE);
+      // the step just taken moved the piston to x_p(time + dt)
+      const auto time_end   = time + static_cast<simtime_t>(dt);
+      const auto shift      = WindowCells(time_end) - WindowCells(time);
+      const auto n_left_out = pairs_left_out;
+      const auto n_harris   = harris_pairs;
+      if (shift > 0) {
+        raise::ErrorIf(shift != window_shift,
+                       "shock_csheet: piston moved more than one window shift "
+                       "in a single step",
+                       HERE);
+        ShiftWindow(domain);
+      }
+      // these lines allow an exact check of the particle number; those of the
+      // first step tell from when on they count
+      const auto some_stopped = shift > 0 and
+                                (pairs_left_out > n_left_out or ions_waiting > 0);
+      if (compensate_stopped_ions and (first_step or some_stopped)) {
+        info::Print(fmt::format("stopped ions at t = %.2f: %u pairs left out at "
+                                "x_max (%u since t = %.2f), %u still to come",
+                                time_end,
+                                pairs_left_out - n_left_out,
+                                pairs_left_out,
+                                count_start,
+                                ions_waiting));
+      }
+      if (csheet != CSheet::none and (first_step or harris_pairs > n_harris)) {
+        info::Print(fmt::format("Harris pairs at t = %.2f: %u came in at x_max "
+                                "(%u since t = %.2f)",
+                                time_end,
+                                harris_pairs - n_harris,
+                                harris_pairs,
+                                count_start));
       }
     }
   };

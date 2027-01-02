@@ -1,0 +1,92 @@
+# csheet_equilibrium_tilt90.toml with sheets twice as thick, L = 2 d_i, in a box twice as
+# long: do they tear by themselves in the time that the shock needs to reach them? Sheets
+# at rest: tilt = 90 (along x), x and y periodic, no piston and no window, up to
+# 30 / Omega_ci. If those of L = 1 d_i do and these do not, use L = 10 in the shocks.
+# README.md, "Tilted sheets", has the tests, the cost and what to look at.
+# Build with -D deposit=esirkepov -D shape_order=3.
+#
+# Box 40 x 40.3 d_i with two sheets of opposite polarity (L = 2 d_i, n_cs = n0), D = L_y / 2 =
+# 100.8 d_e = 10 L apart, the least that the pgen takes. Tearing grows at k L < 1, fastest
+# near 0.5; the length of 200 d_e holds waves with k L = 0.31, 0.63 and 0.94.
+# 7.7e7 particles: one GPU, or a few (ranks that divide the 1000 cells along x).
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "csheet_equilibrium_tilt90_L10"
+  engine  = "srpic"
+  runtime = 7500.0          # [1/omega_pe] = 30 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: with the domain split along y too, the sheets are untested
+    decomposition = [-1, 1]
+
+[grid]
+  resolution = [1000, 1008]                     # 5 cells per d_e
+  extent     = [[0.0, 200.0], [-100.8, 100.8]]  # [d_e] = 40 x 40.3 d_i
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["PERIODIC"], ["PERIODIC"]]
+    particles = [["PERIODIC"], ["PERIODIC"]]
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2       # S3 needs only 2 passes (filter width ~0.33 d_e at 5 cells/d_e)
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 4.5e7        # per MPI rank: 3.9e7 on one
+
+  [[particles.species]]
+    label    = "i+"
+    mass     = 25.0
+    charge   = 1.0
+    maxnpart = 4.5e7
+
+[setup]
+  piston            = false  # no piston, no window
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  csheet_geometry   = "tilted"
+  tilt              = 90.0   # [deg] between the normal of the sheets and x: sheets along x
+  L                 = 10.0   # [d_e] half-thickness = 2 d_i
+  n_cs              = 1.0    # [n0] peak density of the Harris population
+  Bg                = 0.0    # [B0] guide field along z
+
+[output]
+  format   = "BPFile"
+  interval = 1964           # 0.5 / Omega_ci, in steps: a restarted run keeps the output times
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable = false
+
+  [output.spectra]
+    enable = false
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2
+
+[adios2]
+  max_shm_size = 2147483648   # with the default, checkpoints above 2 GiB per rank are damaged

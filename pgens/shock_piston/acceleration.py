@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Ion acceleration in shock_piston runs (1D and 2D).
+Ion acceleration in shock_piston and shock_csheet runs (1D and 2D).
 
     python acceleration.py RUN [RUN ...] [--out DIR] [--formed T] [--jobs N]
 
@@ -28,12 +28,14 @@ The ions are kept apart in three groups:
 
 Definitions:
 - Front: the last place where n_i, averaged over 5 d_e, is above twice the upstream
-  density. In 2D every row of cells along x has its own.
+  density (with current sheets: twice the density loaded there). In 2D every row of
+  cells along x has its own.
 - An ion has crossed the front once it is 1 d_i past it, so an ion that turns around
   in the front itself does not count. Where the shock re-forms, the front jumps ahead
   over ions that did not cross it; this is counted apart.
 - An ion ahead of the front is turned back if it returns although its orbit in the
   uniform upstream field would have taken it away for good: waves have scattered it.
+  Left out for runs with current sheets, where the upstream field is not uniform.
 - An ion that the refresh band of the moving window stops becomes upstream plasma. It
   counts as a new ion from then on.
 
@@ -79,10 +81,22 @@ N_TIMES = 5  # time intervals in the tables and spectra
 
 
 @lru_cache(maxsize=None)
+def shock_csheet():
+    """The analysis of pgens/shock_csheet, which knows its current sheets."""
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shock_csheet"))
+    import shock_csheet
+    return shock_csheet
+
+
+@lru_cache(maxsize=None)
 def opened(d):
     """The run and its parameters, with those that open_run leaves out: the ion variables in the output and
-    their stride, E_p, and the direction of the upstream field."""
+    their stride, E_p, the direction of the upstream field, and the current sheets of a shock_csheet run."""
     run, m = open_run(d)
+    m["sheets"] = None
+    if run.a("setup.csheet_geometry") is not None or run.a("setup.x_cs") is not None:
+        sheets = shock_csheet().Sheet(run)
+        m["sheets"] = sheets if sheets.on else None
     th, ph = (np.radians(float(run.a(f"setup.{k}", 0))) for k in ("Btheta", "Bphi"))
     m["b"] = np.array([np.cos(th), np.sin(th) * np.sin(ph), np.sin(th) * np.cos(ph)])
     m["Ep"] = 1.0 / np.sqrt(1.0 - m["vp"] ** 2) - 1.0
@@ -101,8 +115,12 @@ def running_mean(a, n, periodic=False):
 
 def read_front(d, i):
     """Time, x_max and the front in every row of cells along x at field output i (nan: no front yet)."""
-    run, _ = opened(d)
+    run, m = opened(d)
     x, y = run.grid(i)
+    if m["sheets"]:
+        t, front = float(np.ravel(run.raw("fields", i, ["Time"])[0])[0]), shock_csheet().front_rows(run, m["sheets"], i)
+        run._cache.clear()
+        return t, x[-1] + 0.5 * (x[1] - x[0]), front
     n, t = run.f(i, "fN_2") / run.n_s0, float(np.ravel(run.raw("fields", i, ["Time"])[0])[0])
     run._cache.clear()
     dx = (x[-1] - x[0]) / (len(x) - 1)
@@ -123,20 +141,24 @@ def between(t, times, rows):
 
 def read_ions(d, track, times, i):
     """The ions of output i: distance d to the front [d_i] (> 0: ahead) and energy E in both frames [E_p]. To
-    follow them also their number, label (time of the last reflection off the piston or wall) and flags."""
+    follow them also their number, label (time of the last reflection off the piston or wall) and flags. With
+    track["with_y"] also y, from 0 to 1 over the height of the box."""
     run, m = opened(d)
     names = ["pX1_2", "pU1_2", "pU2_2", "pU3_2"]
     names += [k for k in ("pX2_2", "pIDX_2", "pPLDR0_2", "pRNK_2") if k in m["ions"]]
     p = dict(zip(names, (np.ravel(a) for a in run.raw("particles", i, names))))
     run._cache.clear()
     t, x, u = times[i], p["pX1_2"], np.array([p["pU1_2"], p["pU2_2"], p["pU3_2"]]).T
-    g, vs, row = np.sqrt(1.0 + (u**2).sum(axis=1)), track["speed"], 0
+    g, vs, row, y = np.sqrt(1.0 + (u**2).sum(axis=1)), track["speed"], 0, np.zeros(len(x))
     if m["ny"] > 1:
         (y0, y1), n_rows = np.ravel(run.attrs["grid.extent"])[2:4], track["front"].shape[1]
-        row = np.clip(((p["pX2_2"] - y0) / (y1 - y0) * n_rows).astype(int), 0, n_rows - 1)
+        y = (p["pX2_2"] - y0) / (y1 - y0)
+        row = np.clip((y * n_rows).astype(int), 0, n_rows - 1)
     ahead = x - between(t, track["t"], track["front"])[row]
     E = np.array([g - 1.0, (g - vs * u[:, 0]) / np.sqrt(1.0 - vs**2) - 1.0]) / m["Ep"]
     out = dict(t=t, d=(ahead / m["di"]).astype(np.float32), E=E.astype(np.float32))
+    if track.get("with_y"):
+        out["y"] = y.astype(np.float32)
     if not {"pIDX_2", "pPLDR0_2"} <= m["ions"]:
         return out
 
@@ -162,14 +184,17 @@ def read_ions(d, track, times, i):
     # orbit in the uniform upstream field, after a time s:
     # x + along s + (perp sin(w s) + cross (1 - cos(w s))) / w
     v, w = u / g[:, None], m["wci"] / g
-    along = (v @ m["b"]) * m["b"][0]
-    perp, cross = v[:, 0] - along, v[:, 1] * m["b"][2] - v[:, 2] * m["b"][1]
-    # does it stay ahead of the front? ws: w s where the two are closest
-    away = along - vs
-    ws = np.arctan2(cross, perp) - np.arccos(np.clip(-away / np.hypot(perp, cross), -1.0, 1.0))
-    ws = np.mod(ws, 2.0 * np.pi)
-    closest = ahead + (away * ws + perp * np.sin(ws) + cross * (1.0 - np.cos(ws))) / w
-    out["escaping"] = (ahead > 0) & (away > 0) & (closest > 0)
+    b = np.array([1.0, 0.0, 0.0]) if m["sheets"] else m["b"]  # no uniform field: a straight line
+    along = (v @ b) * b[0]
+    perp, cross = v[:, 0] - along, v[:, 1] * b[2] - v[:, 2] * b[1]
+    out["escaping"] = np.zeros(len(x), bool)
+    if not m["sheets"]:
+        # does it stay ahead of the front? ws: w s where the two are closest
+        away = along - vs
+        ws = np.arctan2(cross, perp) - np.arccos(np.clip(-away / np.hypot(perp, cross), -1.0, 1.0))
+        ws = np.mod(ws, 2.0 * np.pi)
+        closest = ahead + (away * ws + perp * np.sin(ws) + cross * (1.0 - np.cos(ws))) / w
+        out["escaping"] = (ahead > 0) & (away > 0) & (closest > 0)
     # does it touch x_max since the last output, or before the next one?
     for flag, end in (("from_edge", t0), ("to_edge", t1)):
         s = np.linspace(0.0, end - t, 41)[:, None]
@@ -188,10 +213,10 @@ def read_ions(d, track, times, i):
 # an ion at the last output, with its highest energies so far (top) and, for the last time it was ahead of the
 # front, how far it got and whether it was escaping
 STATE = np.dtype([("ion", "i8"), ("side", "i1"), ("group", "i1"), ("label", "f4"), ("d", "f4"), ("E", "f4", 2),
-                  ("top", "f4", 2), ("far", "f4"), ("escaping", "?"), ("to_edge", "?")])
-UPSTREAM = np.array([(0, 1, 0, 0.0, np.nan, (0.0, 0.0), (0.0, 0.0), 0.0, False, False)], STATE)
+                  ("top", "f4", 2), ("far", "f4"), ("escaping", "?"), ("to_edge", "?"), ("y", "f4")])
+UPSTREAM = np.array([(0, 1, 0, 0.0, np.nan, (0.0, 0.0), (0.0, 0.0), 0.0, False, False, 0.0)], STATE)
 CROSSING = np.dtype([("who", "i8"), ("t", "f8"), ("out", "?"), ("jumped", "?"), ("E", "f4", 2), ("far", "f4"),
-                     ("escaping", "?")])
+                     ("escaping", "?"), ("y", "f4")])
 
 
 def follow(outs, formed):
@@ -208,7 +233,7 @@ def follow(outs, formed):
         was[stopped] = UPSTREAM
         was["label"][stopped] = o["label"][stopped]  # the old one, without compensate_stopped_ions
         who, now = index[o["ion"]], was.copy()
-        for key in ("ion", "d", "label", "to_edge"):
+        for key in ("ion", "d", "label", "to_edge") + ("y",) * ("y" in o):
             now[key] = o[key]
         now["E"] = o["E"].T
         now["top"] = np.maximum(was["top"], now["E"])
@@ -228,6 +253,8 @@ def follow(outs, formed):
         c["who"], c["out"], c["jumped"], c["t"] = who[k], ~ahead[k], o["jumped"][k], t0 + w[:, 0] * (o["t"] - t0)
         c["E"] = (1 - w) * was["E"][k] + w * now["E"][k]
         c["far"], c["escaping"] = now["far"][k], now["escaping"][k]
+        dy = now["y"][k] - was["y"][k]
+        c["y"] = np.mod(was["y"][k] + w[:, 0] * (dy - np.round(dy)), 1.0)  # y is periodic
         crossings.append(c)
         now["escaping"][k[c["jumped"]]] = False  # it did not come back, the front caught it
         k = k[c["out"]]
@@ -305,8 +332,8 @@ def sums(o):
     return r
 
 
-def load(d, pool, formed):
-    """The front, the ions and what follows from them for the run d."""
+def load(d, pool, formed, with_y=False):
+    """The front, the ions and what follows from them for the run d. with_y: also where the ions are along y."""
     run, m = opened(d)
     if not m["ions"]:
         sys.exit(f"{d} has no particle output")
@@ -320,12 +347,12 @@ def load(d, pool, formed):
     speed = np.polyfit(t[fit], front[fit].mean(axis=1), 1)[0]
     ranks = 1 + int(run.raw("particles", 0, ["pRNK_2"])[0].max()) if "pRNK_2" in m["ions"] else 1
     run._cache.clear()
-    track, times = dict(t=t, edge=edge, front=front, speed=speed, ranks=ranks), run.times("particles")
+    track, times = dict(t=t, edge=edge, front=front, speed=speed, ranks=ranks, with_y=with_y), run.times("particles")
     use = np.flatnonzero(times < t[-1] + 1e-3)
     outs = list(pool.map(partial(read_ions, d, track, times), use, chunksize=2))
 
     r = dict(name=os.path.basename(d), m=m, track=track, formed=formed, outs=outs, followed="ion" in outs[0],
-             theta=float(run.a("setup.Btheta", 0)), window=run.window)
+             theta=m["sheets"].theta if m["sheets"] else float(run.a("setup.Btheta", 0)), window=run.window)
     r["norm"] = m["stride"] * m["dx"] / (0.5 * m["ppc"] * m["ny"] * m["di"])  # one ion written, in n_0 d_i
     if r["followed"]:
         r["crossings"], r["ions"] = follow(outs, formed)
@@ -364,6 +391,10 @@ def describe(r):
             f"the upstream frame. Ions written every {r['every']:.2g}/`Omega_ci`"
             + (f", one in {m['stride']}" if m["stride"] > 1 else "")
             + ". Times in 1/`Omega_ci`, distances in `d_i`, energies in `E_p`.")
+    if m["sheets"]:
+        text += (" The upstream holds current sheets" + (f" tilted by {m['sheets'].tilt:g} deg" if m["sheets"].tilted else "") +
+                 ": the front is where `n_i` is twice the density loaded there, and whether waves have turned an ion back is "
+                 "left out, as that test needs a uniform upstream field.")
     if not r["followed"]:
         text += " The ions have no number or no label: they cannot be followed, and \"shock\" stands for all ions."
     return [f"# Ion acceleration in {r['name']}", "", text, ""]
@@ -426,8 +457,8 @@ def followed(r):
     out += ["## From one exit to the next", "",
             "Every time an ion of the group shock leaves the front upstream: its energy, median / 90% / maximum, and "
             "what happened since it left the last time. Gain: ratio of the two energies, median and middle 80%, and "
-            "how many of the ions gained. Turned back: by waves, from an orbit that would have taken it away for good.",
-            ""]
+            "how many of the ions gained." + " Turned back: by waves, from an orbit that would have taken it away for good."
+            * (not r["m"]["sheets"]), ""]
     x, number, rising = exits(c[shock[c["who"]]])
     rows = []
     for k in range(1, 9):
@@ -447,8 +478,10 @@ def followed(r):
                 row += [rising[w].sum(), f"{np.median(time):.1f}", f"{np.median(x['far'][w]):.1f}",
                         f"{100 * x['escaping'][w].mean():.0f}%"]
             rows.append(row + [""] * (11 - len(row)))
-    out += table(["exit", "ions", "of all that met the front", "energy, upstream frame", "gain", "energy, shock frame",
-                  "gain", "gained every time in both", "time since", "farthest ahead", "turned back"], rows)
+    head = ["exit", "ions", "of all that met the front", "energy, upstream frame", "gain", "energy, shock frame",
+            "gain", "gained every time in both", "time since", "farthest ahead", "turned back"]
+    n_cols = len(head) - bool(r["m"]["sheets"])
+    out += table(head[:n_cols], [row[:n_cols] for row in rows])
 
     out += ["## Where the energy comes from", "",
             f"Mean energy that an ion of the group shock gains until it has its highest energy: more than {AT_FRONT:g} "

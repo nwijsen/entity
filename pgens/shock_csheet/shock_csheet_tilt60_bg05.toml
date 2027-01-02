@@ -1,0 +1,119 @@
+# shock_csheet_tilt60.toml with a guide field of 0.5 B0 along z (2D, moving window): a shock
+# runs into current sheets tilted by 60 deg to its normal. Between the sheets B is 1.118 B0
+# at theta_Bn = 39.2 deg (30 deg and B0 without guide field); all else is the same.
+# README.md, "Tilted sheets", has the geometry, the tests, the cost and the order of the runs.
+# Build with -D deposit=esirkepov -D shape_order=3.
+#
+# Two sheets of opposite polarity (L = 1 d_i, n_cs = n0), D = L_y sin(tilt) / 2 = 99.8 d_e =
+# 20 L apart along their normal. Along x one follows the other every 200 d_e: until the end,
+# 30 / Omega_ci, four to five pass the shock at every y.
+#
+# Box 200 x 46 d_i. 5000 cells along x = 8 ranks x 625 cells; 4.1e8 particles at t = 0,
+# ~6.8e8 at the end.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "shock_csheet_tilt60_bg05"
+  engine  = "srpic"
+  runtime = 7500.0          # [1/omega_pe] = 30 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: required with MATCH at x_max in 2D (the layer damps
+    # the y-mean of E_y over the whole y extent)
+    decomposition = [-1, 1]
+
+    # the ranks share the dense plasma behind the shock: every 50 steps the borders between
+    # them move by up to 3 cells (README.md, "Load balancing and sorting")
+    [simulation.domain.load_balance]
+      enable   = true
+      interval = 50
+
+[grid]
+  resolution = [5000, 1152]                      # 5 cells per d_e
+  extent     = [[0.0, 1000.0], [-115.2, 115.2]]  # [d_e] = 200 x 46 d_i (initial position)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2       # S3 needs only 2 passes (filter width ~0.33 d_e at 5 cells/d_e)
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+  spatial_sorting_interval = 50   # [steps] keeps the particles in the order of their cells: faster
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 1.6e8        # per MPI rank, of 8: 2.5e7 at t = 0, ~4.5e7 at the end (1.1e8 in the
+                            # first one without load balancing)
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 1.6e8
+    n_payloads_real = 1       # time of an ion's last reflection off the piston (0: none, or stopped at x_max since)
+    tracking        = true    # numbers the ions: every output has the same ones
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  csheet_geometry   = "tilted"
+  tilt              = 60.0   # [deg] between the normal of the sheets and x
+  L                 = 5.0    # [d_e] half-thickness = 1 d_i
+  n_cs              = 1.0    # [n0] peak density of the Harris population
+  Bg                = 0.5    # [B0] guide field along z
+  moving_window     = true
+  # the lines "stopped ions" in <name>.info tell how many ions got to x_max
+  # (1% of the inflow is 1220 pairs per line)
+  compensate_stopped_ions = true
+
+[output]
+  format   = "BPFile"
+  interval = 1964           # 0.5 / Omega_ci, in steps: a restarted run keeps the output times
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable   = true
+    species  = [2]            # ions only
+    stride   = 50             # every 50th ion
+    interval = 982            # 0.25 / Omega_ci: acceleration.py follows the ions from output to output
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [500, 1, 1]   # 2 d_e bins along x
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2
+
+[adios2]
+  max_shm_size = 2147483648   # with the default, checkpoints above 2 GiB per rank are damaged
