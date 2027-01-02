@@ -54,8 +54,14 @@ namespace metric {
       , dx { (x1_max - x1_min) / nx1 }
       , dx_inv { ONE / dx } {
       set_dxMin(find_dxMin());
-      const auto epsilon = std::numeric_limits<real_t>::epsilon() *
-                           static_cast<real_t>(100.0);
+      // the edges x1_min, x1_max are rounded: for a narrow mesh far from the origin
+      // (a subdomain in a moving window, after load balancing) this alone can change
+      // dx by more than 100 epsilon
+      const auto rounding = static_cast<real_t>(4.0) *
+                            math::max(math::abs(x1_min), math::abs(x1_max)) /
+                            (x1_max - x1_min);
+      const auto epsilon  = std::numeric_limits<real_t>::epsilon() *
+                           (static_cast<real_t>(100.0) + rounding);
       if constexpr (D != Dim::_1D) {
         raise::ErrorIf(
           not cmp::AlmostEqual((x2_max - x2_min) / (real_t)(nx2), dx, epsilon),

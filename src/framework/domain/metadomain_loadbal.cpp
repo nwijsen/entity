@@ -361,6 +361,9 @@ namespace ntt {
 
     auto em_old_h = Kokkos::create_mirror_view(local_dom.fields.em);
     Kokkos::deep_copy(em_old_h, local_dom.fields.em);
+    // the next step deposits the currents anew, but an output may come before
+    auto cur_old_h = Kokkos::create_mirror_view(local_dom.fields.cur);
+    Kokkos::deep_copy(cur_old_h, local_dom.fields.cur);
     auto em0_old_h = decltype(Kokkos::create_mirror_view(local_dom.fields.em0)) {};
     auto cur0_old_h = decltype(Kokkos::create_mirror_view(local_dom.fields.cur0)) {};
     if constexpr (S == SimEngine::GRPIC) {
@@ -404,13 +407,14 @@ namespace ntt {
 
     local_dom.fields = Fields<M::Dim, S> { new_local_ncells };
     CopyShifted<M::Dim, 6>(em_old_h, local_dom.fields.em, delta);
+    CopyShifted<M::Dim, 3>(cur_old_h, local_dom.fields.cur, delta);
     if constexpr (S == SimEngine::GRPIC) {
       CopyShifted<M::Dim, 6>(em0_old_h, local_dom.fields.em0, delta);
       CopyShifted<M::Dim, 3>(cur0_old_h, local_dom.fields.cur0, delta);
     }
 
     /* --- 8. Refill ghost zones from neighbors ---------------------------- */
-    CommunicateFields(local_dom, Comm::E | Comm::B);
+    CommunicateFields(local_dom, Comm::E | Comm::B | Comm::J);
 
     /* --- 9. Shift particle indices, retag, and migrate ------------------- */
     // Particle indices i_d are in active-cell coordinates: i_d in [0, n_active)
