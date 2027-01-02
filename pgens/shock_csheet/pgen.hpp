@@ -22,11 +22,15 @@
 #include "framework/domain/domain.h"
 #include "framework/domain/metadomain.h"
 #include "framework/parameters/parameters.h"
+#include "kernels/particle_shapes.hpp"
 #include "kernels/pushers/context.h"
+
+#include <Kokkos_Core.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -87,6 +91,20 @@
  * B_x and B_y are taken from A_z = -p Bmag L ln cosh(u / L) at the cell corners,
  * i.e. tanh is averaged over each cell face: div B = 0 then holds on the grid.
  *
+ * setup.clock turns the field and the current of tilted sheets about their normal,
+ * out of the x-y plane. With t = (-s, c, 0) and z = (0, 0, 1)
+ *
+ *   B = p Bmag tanh(u / L) [cos(clock) t + sin(clock) z] + Bg e,
+ *   e = cos(clock) z - sin(clock) t,    J and the drifts are along p e.
+ *
+ * B_z depends on u only, so it does not enter div B. The part of Bg in the plane is
+ * the same on both sides of a sheet, so theta_Bn is not. Part of the current then
+ * runs along x and through x_max, where the wall would stop it: this needs
+ *
+ * setup.reload_width: at every shift of the window the plasma in the last reload_width
+ * at x_max is taken out and the undisturbed upstream is loaded there. This replaces the
+ * refresh band and the compensation of stopped ions (see TakeOut and SettleRegion).
+ *
  * Conventions as in shock_piston: electrons are species 1 and ions species 2,
  * temperature = kT_e / (m_e c^2), temperature_ratio = T_i / T_e (background and
  * sheet). Bmag and Bg are in B0; n_cs is in n0 and, like ppc0, counts both
@@ -131,6 +149,7 @@ namespace user {
     @param x_cs: centre of the sheet; shifts tilted sheets along x
     @param width: half-thickness L of the sheet
     @param tilt: angle between the normal of tilted sheets and x [deg]
+    @param clock: turns their field and current about that normal [deg]
     @param height: extent of the box in y, which holds a pair of tilted sheets
     @param dx: cell size
   */
@@ -144,6 +163,7 @@ namespace user {
              real_t x_cs,
              real_t width,
              real_t tilt,
+             real_t clock,
              real_t height,
              real_t dx)
       : geometry { geometry }
@@ -157,6 +177,9 @@ namespace user {
       , s { static_cast<real_t>(std::sin(tilt * convert::deg2rad)) }
       , spacing { static_cast<real_t>(
           0.5 * height * std::sin(tilt * convert::deg2rad)) }
+      , turned { clock != ZERO }
+      , cos_clock { static_cast<real_t>(std::cos(clock * convert::deg2rad)) }
+      , sin_clock { static_cast<real_t>(std::sin(clock * convert::deg2rad)) }
       , half_dx { HALF * dx } {}
 
     Inline auto bx1(const coord_t<D>& x) const -> real_t {
@@ -164,7 +187,8 @@ namespace user {
         return ZERO;
       }
       if (geometry == CSheet::tilted) {
-        return -s * Bmag * Reversal(x, s * half_dx);
+        const auto b = -s * Bmag * Reversal(x, s * half_dx);
+        return turned ? cos_clock * b + sin_clock * s * Bg : b;
       }
       return Bmag * math::cos(Btheta);
     }
@@ -174,14 +198,15 @@ namespace user {
         return SIGN(Bphi) * Bmag * math::tanh((x[0] - x_cs) / L);
       }
       if (geometry == CSheet::tilted) {
-        return c * Bmag * Reversal(x, c * half_dx);
+        const auto b = c * Bmag * Reversal(x, c * half_dx);
+        return turned ? cos_clock * b - sin_clock * c * Bg : b;
       }
       return Bmag * math::sin(Btheta) * math::sin(Bphi);
     }
 
-    Inline auto bx3(const coord_t<D>&) const -> real_t {
+    Inline auto bx3(const coord_t<D>& x) const -> real_t {
       if (geometry != CSheet::none) {
-        return Bg;
+        return turned ? sin_clock * Bmag * Reversal(x, ZERO) + cos_clock * Bg : Bg;
       }
       return Bmag * math::sin(Btheta) * math::cos(Bphi) + Bg;
     }
@@ -210,7 +235,20 @@ namespace user {
       return ZERO;
     }
 
-    // sign of the current J_z it carries
+    // turns a vector from a sheet with J_z > 0 (or its current along p z) to the
+    // direction of the current here: about the normal, by the clock angle
+    Inline void Turn(vec_t<Dim::_3D>& v) const {
+      if (turned) {
+        const auto along_n = c * v[0] + s * v[1];
+        const auto along_t = c * v[1] - s * v[0];
+        const auto new_t   = cos_clock * along_t - sin_clock * v[2];
+        v[2]               = cos_clock * v[2] + sin_clock * along_t;
+        v[0]               = c * along_n - s * new_t;
+        v[1]               = s * along_n + c * new_t;
+      }
+    }
+
+    // sign of the current J_z it carries (before it is turned by the clock angle)
     Inline auto current_sign(const coord_t<D>& x) const -> real_t {
       if (geometry == CSheet::tilted) {
         real_t polarity;
@@ -225,6 +263,9 @@ namespace user {
     const real_t Bmag, Btheta, Bphi, Bg, x_cs, L;
     // tilted sheets: normal (c, s, 0), distance D between two of them
     const real_t c, s, spacing;
+    // and the clock angle, if not 0
+    const bool   turned;
+    const real_t cos_clock, sin_clock;
     const real_t half_dx;
 
     // distance u from the centre of the nearest tilted sheet along its normal,
@@ -265,7 +306,7 @@ namespace user {
   };
 
   // momenta of one species of the Harris population: a Maxwellian drifting
-  // along z (drift: 4-velocity for a current along +z)
+  // along z (drift: 4-velocity for a current along +z), or along the turned current
   template <Dimension D>
   struct HarrisMomenta {
     const Upstream<D>          upstream;
@@ -279,6 +320,7 @@ namespace user {
                                                     temperature,
                                                     upstream.current_sign(x) * drift,
                                                     in::x3);
+      upstream.Turn(u);
     }
   };
 
@@ -349,9 +391,10 @@ namespace user {
     // magnetic field
     const real_t Bmag, Btheta, Bphi, Bg;
     // current sheet: geometry, centre, half-thickness L, peak density of the
-    // Harris population (both species, [n0]), angle between normal and x [deg]
+    // Harris population (both species, [n0]), angle between normal and x, angle of
+    // field and current about the normal [deg]
     const CSheet csheet;
-    const real_t x_cs, L_cs, n_cs, tilt;
+    const real_t x_cs, L_cs, n_cs, tilt, clock;
     // upstream fields and Harris population as a function of position
     Upstream<D>  init_flds;
     // moving window following the piston
@@ -361,6 +404,9 @@ namespace user {
     // MATCH layer at x_max: in 2D/3D the pgen damps the transverse mean of
     // E_y (E_z) there (DampTransverseMeanE)
     const bool    match_at_xmax;
+    // columns at x_max whose plasma is taken out at every shift, to load the
+    // undisturbed upstream there (0: load the new slab only; see TakeOut)
+    const int     reload_cells;
     // band at the inner edge of the MATCH layer in which the plasma gets
     // new momenta at every shift (window only; see DefaultRefreshWidth)
     const real_t  refresh_width;
@@ -373,6 +419,9 @@ namespace user {
     // for the log: their number, and the pairs left out and the Harris pairs that
     // came in since `count_start`, the start or restart of the run
     npart_t       ions_waiting { 0 }, pairs_left_out { 0 }, harris_pairs { 0 };
+    // and, with a reload region, the electrons and the ions taken out at the last
+    // shift, and the background pairs and the Harris pairs loaded
+    npart_t       reloaded[4] { 0, 0, 0, 0 };
     simtime_t     count_start { -1.0 };
     // window shift [cells]: equal to the ghost-zone width, so that MPI
     // subdomains split along x can be shifted with their ghost cells
@@ -413,6 +462,7 @@ namespace user {
       , tilt { csheet == CSheet::tilted
                  ? params.template get<real_t>("setup.tilt")
                  : ZERO }
+      , clock { params.template get<real_t>("setup.clock", ZERO) }
       , init_flds { csheet,
                     Bmag,
                     Btheta,
@@ -421,6 +471,7 @@ namespace user {
                     x_cs,
                     L_cs,
                     tilt,
+                    clock,
                     metadomain.mesh().extent(in::x2).second -
                       metadomain.mesh().extent(in::x2).first,
                     dx0 }
@@ -432,6 +483,8 @@ namespace user {
                         : ZERO }
       , match_at_xmax { match_width > ZERO and
                         metadomain.mesh().flds_bc()[0].second == FldsBC::MATCH }
+      , reload_cells { static_cast<int>(std::lround(
+          params.template get<real_t>("setup.reload_width", ZERO) / dx0)) }
       , refresh_width { params.template get<real_t>("setup.refresh_width",
                                                     DefaultRefreshWidth()) }
       , compensate_stopped_ions { params.template get<bool>(
@@ -468,6 +521,7 @@ namespace user {
                          HERE);
         }
       }
+      CheckReload();
       raise::ErrorIf(window_lag < 0,
                      "shock_csheet: setup.window_lag must be >= 0",
                      HERE);
@@ -491,6 +545,9 @@ namespace user {
       raise::ErrorIf(csheet != CSheet::tilted and params.contains("setup.tilt"),
                      "shock_csheet: setup.tilt needs csheet_geometry = \"tilted\"",
                      HERE);
+      raise::ErrorIf(csheet != CSheet::tilted and params.contains("setup.clock"),
+                     "shock_csheet: setup.clock needs csheet_geometry = \"tilted\"",
+                     HERE);
       if (csheet == CSheet::facing) {
         CheckHarrisSheet();
         CheckFacingSheet();
@@ -499,6 +556,46 @@ namespace user {
         CheckTiltedSheets();
       }
       SeedDomains();
+    }
+
+    void CheckReload() const {
+      const auto width = params.template get<real_t>("setup.reload_width", ZERO);
+      if (width == ZERO) {
+        // the wall at x_max stops the part of the current along x
+        raise::ErrorIf(clock != ZERO and
+                         metadomain.mesh().flds_bc()[0].first != FldsBC::PERIODIC,
+                       "shock_csheet: setup.clock needs setup.reload_width > 0 (or "
+                       "a periodic x): part of the current of the sheets is along x",
+                       HERE);
+        return;
+      }
+      raise::ErrorIf(not(moving_window and match_at_xmax) or D != Dim::_2D,
+                     "shock_csheet: setup.reload_width is for 2D and needs the "
+                     "moving window and a MATCH layer at x_max",
+                     HERE);
+      raise::ErrorIf(refresh_width != ZERO or compensate_stopped_ions,
+                     "shock_csheet: setup.reload_width replaces "
+                     "setup.refresh_width and setup.compensate_stopped_ions: remove "
+                     "them",
+                     HERE);
+      raise::ErrorIf(reload_cells < window_shift or 2 * reload_cells > BoxCells(),
+                     fmt::format("shock_csheet: setup.reload_width must be between "
+                                 "%d cells and half of the box",
+                                 window_shift),
+                     HERE);
+      const auto cell  = static_cast<double>(dx0);
+      const auto light = window_shift * cell / static_cast<double>(piston_velocity);
+      info::Print(fmt::format("reload region: the last %d columns at x_max (%.2f); "
+                              "light goes %.2f between two shifts of the window",
+                              reload_cells,
+                              reload_cells * cell,
+                              light));
+      if (reload_cells * cell < light) {
+        raise::Warning("shock_csheet: setup.reload_width is smaller than the way of "
+                       "light between two shifts of the window: what x_max does to "
+                       "the plasma gets out of the reload region",
+                       HERE);
+      }
     }
 
     // start the random numbers of the local domains from setup.seed (0: as entity does)
@@ -593,6 +690,9 @@ namespace user {
       raise::ErrorIf(tilt <= ZERO or tilt > static_cast<real_t>(90),
                      "shock_csheet: setup.tilt must be above 0 and at most 90 deg",
                      HERE);
+      raise::ErrorIf(clock < ZERO or clock > static_cast<real_t>(90),
+                     "shock_csheet: setup.clock must be from 0 to 90 deg",
+                     HERE);
       const auto& mesh = metadomain.mesh();
       if constexpr (D != Dim::_1D) {
         raise::ErrorIf(mesh.flds_bc()[1].first != FldsBC::PERIODIC,
@@ -622,13 +722,26 @@ namespace user {
                         convert::deg2rad),
           HERE);
       }
-      info::Print(fmt::format(
-        "tilted current sheets: D = %.2f (%.1f L) apart along their normal, "
-        "theta_Bn = %.2f deg",
-        spacing,
-        spacing / static_cast<double>(L_cs),
-        std::acos(std::sin(angle) * Bmag / std::hypot(Bmag, Bg)) /
-          convert::deg2rad));
+      // beyond a sheet B_x = s (Bg sin(clock) -+ Bmag cos(clock)), for u > 0 and
+      // u < 0 if p = +1
+      const auto turn     = clock * convert::deg2rad;
+      const auto theta_Bn = [&](double side) {
+        const auto Bt = Bg * std::sin(turn) - side * Bmag * std::cos(turn);
+        return std::acos(std::abs(std::sin(angle) * Bt) / std::hypot(Bmag, Bg)) /
+               convert::deg2rad;
+      };
+      auto text = fmt::format("tilted current sheets: D = %.2f (%.1f L) apart "
+                              "along their normal, theta_Bn = %.2f deg",
+                              spacing,
+                              spacing / static_cast<double>(L_cs),
+                              theta_Bn(1.0));
+      if (clock != ZERO) {
+        text += fmt::format(" where u > 0 and p = +1, %.2f deg on the other side "
+                            "of a sheet; field and current turned by %.1f deg",
+                            theta_Bn(-1.0),
+                            clock);
+      }
+      info::Print(text);
     }
 
     // temperature of species s (0: electrons, 1: ions) of the Harris
@@ -678,9 +791,9 @@ namespace user {
     // Default refresh band: 4 window shifts, or more if electrons at 3 times
     // their thermal speed could cross it between two shifts (when the window
     // is slow compared to the electrons); at most the MATCH layer. None
-    // without the window or the layer.
+    // without the window or the layer, or with a reload region.
     auto DefaultRefreshWidth() const -> real_t {
-      if (not(moving_window and match_at_xmax)) {
+      if (not(moving_window and match_at_xmax) or reload_cells > 0) {
         return ZERO;
       }
       const auto slab  = static_cast<real_t>(window_shift) * dx0;
@@ -962,6 +1075,29 @@ namespace user {
       }
     }
 
+    // The injector can round a position up to x_max. Such a particle (one of those
+    // from n_old on) is in no cell of the box, and if the ranks are balanced in the
+    // same step it is lost: put it at the end of the last cell.
+    void KeepInside(Domain<S, M>& domain, const npart_t (&n_old)[2]) const {
+      const auto ni1  = static_cast<int>(domain.mesh.n_active(in::x1));
+      const auto last = static_cast<prtldx_t>(1) -
+                        std::numeric_limits<prtldx_t>::epsilon();
+      for (auto s { 0u }; s < 2u; ++s) {
+        auto& species = domain.species[s];
+        auto  i1      = species.i1;
+        auto  dx1     = species.dx1;
+        Kokkos::parallel_for(
+          "KeepInside",
+          CreateParticleRangePolicy<Dim::_1D>({ n_old[s] }, { species.npart() }),
+          Lambda(prtlidx_t p) {
+            if (i1(p) >= ni1) {
+              i1(p)  = ni1 - 1;
+              dx1(p) = last;
+            }
+          });
+      }
+    }
+
     // Take one pair out of the slab just injected (the particles from n_old on) for
     // every ion in stopped_ions, in the same row. The electron and the ion of a pair
     // are at the same place, so this leaves no charge. Background and Harris pairs
@@ -999,6 +1135,347 @@ namespace user {
       return left_out;
     }
 
+    /*
+      setup.reload_width: what the wall and the layer at x_max do to the plasma
+      (they stop a current along x and turn back ions from the shock) stays in the
+      last reload_cells columns, if these are more than light can cross between two
+      window shifts. At every shift TakeOut empties them, the undisturbed upstream
+      is loaded there, and SettleRegion sets the fields. They replace the refresh
+      band and compensate_stopped_ions. The region can lie on several ranks. (2D)
+    */
+
+    auto BoxCells() const -> int {
+      return static_cast<int>(metadomain.mesh().n_active(in::x1));
+    }
+
+    // columns that the charge of a particle reaches, with the passes of the filter
+    auto ChargeReach() const -> int {
+      return (static_cast<int>(SHAPE_ORDER) + 1) / 2 + 1 +
+             static_cast<int>(
+               params.template get<unsigned short>("algorithms.current_filters"));
+    }
+
+    // Charge at the nodes, smoothed as the currents are, of the first n_species
+    // species from i_from up to column i_to of the box: on the host, summed over all
+    // ranks. First index: columns, from ChargeReach() ahead of the region to as many
+    // beyond x_max.
+    auto ChargeAtNodes(const Domain<S, M>& domain,
+                       int                 i_from,
+                       int                 i_to,
+                       unsigned int        n_species) const
+      -> array_mirror_t<double**> {
+      static constexpr unsigned short O { (SHAPE_ORDER > 0) ? SHAPE_ORDER : 1 };
+      const auto n_cols = reload_cells + 2 * ChargeReach();
+      const auto n_rows = static_cast<int>(domain.mesh.n_active(in::x2));
+      const auto offset = static_cast<int>(domain.offset_ncells()[0]);
+      const auto first  = BoxCells() - reload_cells - ChargeReach();
+      array_t<double**> charge { "charge_at_nodes",
+                                 static_cast<std::size_t>(n_cols),
+                                 static_cast<std::size_t>(n_rows) };
+      for (auto s { 0u }; s < n_species; ++s) {
+        const auto& species = domain.species[s];
+        const auto  i1      = species.i1;
+        const auto  i2      = species.i2;
+        const auto  dx1     = species.dx1;
+        const auto  dx2     = species.dx2;
+        const auto  weight  = species.weight;
+        const auto  tag     = species.tag;
+        const auto  q       = static_cast<real_t>(species.charge());
+        Kokkos::parallel_for(
+          "ChargeAtNodes",
+          species.rangeActiveParticles(),
+          Lambda(prtlidx_t p) {
+            const auto i = i1(p) + offset;
+            if (tag(p) != ParticleTag::alive or i < i_from or i >= i_to) {
+              return;
+            }
+            int    k_min, j_min;
+            real_t shape_x[O + 1], shape_y[O + 1];
+            prtl_shape::order<false, O>(i - first,
+                                        static_cast<real_t>(dx1(p)),
+                                        k_min,
+                                        shape_x);
+            prtl_shape::order<false, O>(i2(p),
+                                        static_cast<real_t>(dx2(p)),
+                                        j_min,
+                                        shape_y);
+            for (auto a { 0 }; a <= static_cast<int>(O); ++a) {
+              const auto k = k_min + a;
+              if (k < 0 or k >= n_cols) {
+                continue;
+              }
+              for (auto b { 0 }; b <= static_cast<int>(O); ++b) {
+                Kokkos::atomic_add(
+                  &charge(k, (j_min + b + n_rows) % n_rows),
+                  static_cast<double>(q * weight(p) * shape_x[a] * shape_y[b]));
+              }
+            }
+          });
+      }
+      auto rho = Kokkos::create_mirror_view(charge);
+      Kokkos::deep_copy(rho, charge);
+      SumOverRanks(rho.data(), rho.size());
+      for (auto pass { 0u };
+           pass < params.template get<unsigned short>("algorithms.current_filters");
+           ++pass) {
+        for (auto j { 0 }; j < n_rows; ++j) {
+          double before { 0.0 };
+          for (auto k { 0 }; k < n_cols; ++k) {
+            const auto here  = rho(k, j);
+            const auto after = (k + 1 < n_cols) ? rho(k + 1, j) : 0.0;
+            rho(k, j)        = 0.5 * here + 0.25 * (before + after);
+            before           = here;
+          }
+        }
+        for (auto k { 0 }; k < n_cols; ++k) {
+          const auto start  = rho(k, 0);
+          auto       before = rho(k, n_rows - 1);
+          for (auto j { 0 }; j < n_rows; ++j) {
+            const auto here  = rho(k, j);
+            const auto after = (j + 1 < n_rows) ? rho(k, j + 1) : start;
+            rho(k, j)        = 0.5 * here + 0.25 * (before + after);
+            before           = here;
+          }
+        }
+      }
+      return rho;
+    }
+
+    // takes all particles of the region out and returns their charge at the nodes
+    auto TakeOut(Domain<S, M>& domain) -> array_mirror_t<double**> {
+      if constexpr (D == Dim::_2D) {
+        const auto i_cut   = BoxCells() - reload_cells;
+        const auto removed = ChargeAtNodes(domain, i_cut, BoxCells() + 1, 2u);
+        const auto offset  = static_cast<int>(domain.offset_ncells()[0]);
+        for (auto s { 0u }; s < 2u; ++s) {
+          auto&      species = domain.species[s];
+          const auto i1      = species.i1;
+          auto       tag     = species.tag;
+          npart_t    n_out { 0 };
+          Kokkos::parallel_reduce(
+            "TakeOut",
+            species.rangeActiveParticles(),
+            Lambda(prtlidx_t p, npart_t & n) {
+              if (tag(p) == ParticleTag::alive and i1(p) + offset >= i_cut) {
+                tag(p)  = ParticleTag::dead;
+                n      += 1;
+              }
+            },
+            n_out);
+          reloaded[s] = n_out;
+          if (n_out > 0) {
+            species.RemoveDead(); // makes room for what is loaded next
+          }
+          NumberForGood(domain, s);
+        }
+        return removed;
+      } else {
+        (void)domain;
+        return {};
+      }
+    }
+
+    /*
+      Particles that are followed (tracking) have a number of 32 bits, counted per
+      rank. All plasma ever loaded in the region would use them up: 3.2e9 of 4.3e9 in
+      30 / Omega_ci of shock_csheet_tilt30.toml. So the region only lends numbers:
+      LendNumbers sets the count back after the load, and at the next shift
+      NumberForGood gives those that have left the region in the meantime a number of
+      their own.
+    */
+    void NumberForGood(Domain<S, M>& domain, unsigned int s) const {
+      auto& species = domain.species[s];
+      if (not species.use_tracking()) {
+        return;
+      }
+      // the lent numbers of each rank, from its count on: a particle can have moved to
+      // another rank since
+      array_t<npart_t*> counts { "counts", metadomain.ndomains() };
+      auto              counts_h = Kokkos::create_mirror_view(counts);
+      counts_h(domain.index())   = species.counter();
+      SumOverRanks(counts_h.data(), counts_h.size());
+      Kokkos::deep_copy(counts, counts_h);
+      const auto tag    = species.tag;
+      auto       number = species.pld_i;
+      const auto next   = species.counter();
+      const auto here   = static_cast<npart_t>(domain.index());
+      npart_t    n_new { 0 };
+      Kokkos::parallel_scan(
+        "NumberForGood",
+        species.rangeActiveParticles(),
+        Lambda(prtlidx_t p, npart_t & n, const bool last) {
+#if defined(MPI_ENABLED)
+          const auto owner = number(p, pldi::domIdx);
+#else
+          const auto owner = here;
+#endif
+          if (tag(p) == ParticleTag::alive and
+              number(p, pldi::spcCtr) >= counts(owner)) {
+            if (last) {
+              number(p, pldi::spcCtr) = next + n;
+#if defined(MPI_ENABLED)
+              number(p, pldi::domIdx) = here;
+#endif
+            }
+            n += 1;
+          }
+        },
+        n_new);
+      species.set_counter(next + n_new);
+    }
+
+    void LendNumbers(Domain<S, M>& domain, const npart_t (&before)[2]) const {
+      for (auto s { 0u }; s < 2u; ++s) {
+        auto& species = domain.species[s];
+        raise::ErrorIf(species.use_tracking() and species.counter() < before[s],
+                       fmt::format("shock_csheet: a rank has given all %u numbers "
+                                   "that there are for particles followed by number",
+                                   std::numeric_limits<npart_t>::max()),
+                       HERE);
+        species.set_counter(before[s]);
+      }
+    }
+
+    /*
+      Fields of the region after the load: those of the undisturbed upstream, but for
+      E_x, which follows from the charge. It goes on from its value just ahead of the
+      region, row by row, with the charge that the cut has left there, and would reach
+      x_max and ring. So the new electrons are moved along x, by some hundredths of a
+      cell, such that E_x ends at the edge of the region, within the width of a
+      particle: the shorter this way, the less noise. Then E_x gets the field of all the
+      charge that is there. div E = rho stays as good as it was.
+      removed: charge at the nodes that TakeOut has taken away.
+    */
+    void SettleRegion(Domain<S, M>&                   domain,
+                      const array_mirror_t<double**>& removed) const {
+      if constexpr (D == Dim::_2D) {
+        const auto ng     = static_cast<int>(N_GHOSTS);
+        const auto reach  = ChargeReach();
+        const auto i_cut  = BoxCells() - reload_cells;
+        const auto n_cols = reload_cells + 2 * reach;
+        const auto n_rows = static_cast<int>(domain.mesh.n_active(in::x2));
+        const auto ni1    = static_cast<int>(domain.mesh.n_active(in::x1));
+        // column of the arrays below = local column + shift
+        const auto shift  = static_cast<int>(domain.offset_ncells()[0]) - i_cut + reach;
+        // step of E_x [B0] at a node that holds a unit of charge
+        const auto factor = static_cast<double>(
+          params.template get<real_t>("scales.q0") /
+          (params.template get<real_t>("scales.B0") *
+           params.template get<real_t>("scales.V0")));
+        auto       EM     = domain.fields.em;
+
+        // E_x just ahead of the region, before the change
+        array_t<double*> ex_ahead { "ex_ahead", static_cast<std::size_t>(n_rows) };
+        const auto       i_ahead = reach - 1 - shift;
+        if (i_ahead >= 0 and i_ahead < ni1) {
+          Kokkos::parallel_for(
+            "ExAhead",
+            CreateRangePolicy<Dim::_1D>({ 0 }, { domain.mesh.n_active(in::x2) }),
+            Lambda(cellidx_t j) { ex_ahead(j) = EM(i_ahead + ng, j + ng, em::ex1); });
+        }
+        auto ex_ahead_h = Kokkos::create_mirror_view(ex_ahead);
+        Kokkos::deep_copy(ex_ahead_h, ex_ahead);
+        SumOverRanks(ex_ahead_h.data(), ex_ahead_h.size());
+
+        // move the electrons: by d cells makes E_x = factor * d * electrons per cell
+        const auto stays     = ChargeAtNodes(domain, i_cut - reach, i_cut, 2u);
+        const auto electrons = ChargeAtNodes(domain, i_cut, BoxCells() + 1, 1u);
+        array_t<double**> move { "move_electrons", stays.extent(0), stays.extent(1) };
+        auto              move_h = Kokkos::create_mirror_view(move);
+        for (auto j { 0 }; j < n_rows; ++j) {
+          auto ex = ex_ahead_h(j); // without the move, at x_max
+          for (auto k { 0 }; k < n_cols; ++k) {
+            ex += factor * (k < reach ? -removed(k, j) : stays(k, j));
+          }
+          // not at the first node: no electron may get out of the region
+          for (auto k { 1 }; k < reload_cells; ++k) {
+            const auto n         = std::max(-electrons(k + reach, j), 1.0);
+            move_h(k + reach, j) = std::clamp(-ex / (factor * n), -0.5, 0.5);
+          }
+        }
+        Kokkos::deep_copy(move, move_h);
+        {
+          auto&      species = domain.species[0];
+          auto       i1      = species.i1;
+          auto       dx1     = species.dx1;
+          const auto i2      = species.i2;
+          const auto dx2     = species.dx2;
+          const auto tag     = species.tag;
+          Kokkos::parallel_for(
+            "MoveElectrons",
+            species.rangeActiveParticles(),
+            Lambda(prtlidx_t p) {
+              const auto k = i1(p) + shift;
+              if (tag(p) != ParticleTag::alive or k < reach) {
+                return;
+              }
+              const auto fx = static_cast<double>(dx1(p));
+              const auto fy = static_cast<double>(dx2(p));
+              const auto j  = i2(p) % n_rows;
+              const auto j_ = (j + 1) % n_rows;
+              const auto d  = (1.0 - fx) * move(k, j) + fx * move(k + 1, j);
+              const auto d_ = (1.0 - fx) * move(k, j_) + fx * move(k + 1, j_);
+              const auto x  = static_cast<double>(i1(p)) + fx + (1.0 - fy) * d +
+                             fy * d_;
+              auto       i_new  = static_cast<int>(math::floor(x));
+              auto       dx_new = static_cast<prtldx_t>(x - i_new);
+              if (dx_new >= static_cast<prtldx_t>(1)) { // round-off
+                i_new  += 1;
+                dx_new  = static_cast<prtldx_t>(0);
+              }
+              if (i_new >= 0 and i_new < ni1) { // else it stays: not out of the rank
+                i1(p)  = i_new;
+                dx1(p) = dx_new;
+              }
+            });
+        }
+
+        // ahead of the region the change of E_x, in it the new value
+        const auto loaded = ChargeAtNodes(domain, i_cut, BoxCells() + 1, 2u);
+        array_t<double**> ex { "ex_of_region", stays.extent(0), stays.extent(1) };
+        auto              ex_h = Kokkos::create_mirror_view(ex);
+        for (auto j { 0 }; j < n_rows; ++j) {
+          double sum { 0.0 };
+          for (auto k { 0 }; k < n_cols; ++k) {
+            sum += factor * (loaded(k, j) + (k < reach ? -removed(k, j) : stays(k, j)));
+            ex_h(k, j) = sum + (k < reach ? 0.0 : ex_ahead_h(j));
+          }
+        }
+        Kokkos::deep_copy(ex, ex_h);
+        const auto flds   = init_flds;
+        const auto metric = domain.mesh.metric;
+        Kokkos::parallel_for(
+          "FieldsOfRegion",
+          CreateRangePolicy<Dim::_2D>(
+            { 0, 0 },
+            { domain.mesh.n_all(in::x1), domain.mesh.n_all(in::x2) }),
+          Lambda(cellidx_t i1, cellidx_t i2) {
+            const auto i = static_cast<int>(i1) - ng;
+            const auto j = static_cast<int>(i2) - ng;
+            const auto k = i + shift;
+            if (k < 0 or k >= n_cols) {
+              return;
+            }
+            const auto value = static_cast<real_t>(ex(k, (j + n_rows) % n_rows));
+            if (k < reach) {
+              EM(i1, i2, em::ex1) += value;
+              return;
+            }
+            EM(i1, i2, em::ex1) = value;
+            EM(i1, i2, em::ex2) = ZERO;
+            EM(i1, i2, em::ex3) = ZERO;
+            const auto i_ = static_cast<real_t>(i) + HALF;
+            const auto j_ = static_cast<real_t>(j) + HALF;
+            EM(i1, i2, em::bx3) = flds.bx3(
+              { metric.template convert<1, Crd::Cd, Crd::Ph>(i_),
+                metric.template convert<2, Crd::Cd, Crd::Ph>(j_) });
+          });
+      } else {
+        (void)domain;
+        (void)removed;
+      }
+    }
+
     // move the box ahead by window_shift cells
     void ShiftWindow(Domain<S, M>& domain) {
       // all plasma is ahead of the piston, i.e. beyond the cells that are
@@ -1021,6 +1498,11 @@ namespace user {
 
       // shift fields and particles back by window_shift cells, move the box
       arch::MoveWindow<M, in::x1>(domain, metadomain, window_shift);
+
+      array_mirror_t<double**> removed; // charge of what is taken out of the region
+      if (reload_cells > 0) {
+        removed = TakeOut(domain);
+      }
 
       // only the subdomain at the global x_max holds the new slab
       const bool at_xmax = (domain.mesh.prtl_bc()[0].second != PrtlBC::SYNC);
@@ -1076,13 +1558,18 @@ namespace user {
         Kokkos::deep_copy(stopped_ions, stopped_h);
       }
 
-      // new slab: fresh plasma at rest. InjectUniform injects
+      // new slab, or the whole reload region, of which several ranks can hold a
+      // part: fresh plasma at rest. InjectUniform injects
       // floor(ppc * cells) particles, so a little slack keeps round-off in
       // the slab width from dropping one (of 192 per species and slab in
       // shock_csheet_window.toml: 0.5% too little plasma in every slab).
       // A workaround for entity's injector: drop it if that rounds instead.
-      npart_t n_pairs[2] = { 0, 0 }; // left out for stopped ions, and Harris pairs
-      if (at_xmax) {
+      npart_t    n_pairs[2] = { 0, 0 }; // left out for stopped ions, and Harris pairs
+      const auto x_max   = (reload_cells > 0) ? metadomain.mesh().extent(in::x1).second
+                                              : x_edge;
+      const auto load_dx = static_cast<real_t>(std::max(reload_cells, window_shift)) *
+                           dx0;
+      if (at_xmax or (reload_cells > 0 and x_edge > x_max - load_dx + HALF * dx0)) {
         real_t ncol = HALF * params.template get<real_t>("particles.ppc0");
         for (auto d { 1u }; d < static_cast<unsigned int>(M::Dim); ++d) {
           ncol *= static_cast<real_t>(domain.mesh.n_active(static_cast<in>(d)));
@@ -1091,13 +1578,15 @@ namespace user {
         boundaries_t<real_t> slab;
         for (auto d { 0u }; d < static_cast<unsigned int>(M::Dim); ++d) {
           if (d == 0) {
-            slab.emplace_back(x_edge - slab_dx - slack * dx0, x_edge);
+            slab.emplace_back(x_max - load_dx - slack * dx0, x_max);
           } else {
             slab.push_back(Range::All);
           }
         }
         const npart_t n_old[2] = { domain.species[0].npart(),
                                    domain.species[1].npart() };
+        const npart_t numbers[2] = { domain.species[0].counter(),
+                                     domain.species[1].counter() };
         arch::InjectUniformMaxwellians<S, M>(
           params,
           domain,
@@ -1110,8 +1599,13 @@ namespace user {
           slab);
         // the Harris population is loaded cell by cell: half a cell inside the
         // slab again, for the same reason as above
-        slab[0].first = x_edge - slab_dx + HALF * dx0;
+        slab[0].first = x_max - load_dx + HALF * dx0;
         n_pairs[1]    = InjectHarris(domain, slab);
+        if (reload_cells > 0 or
+            (metadomain.ndomains() > 1 and
+             params.template get<bool>("simulation.domain.load_balance.enable"))) {
+          KeepInside(domain, n_old);
+        }
         // the injectors keep the labels of the slots they reuse
         for (auto s { 0u }; s < 2u; ++s) {
           auto& species = domain.species[s];
@@ -1126,6 +1620,16 @@ namespace user {
         if (compensate_stopped_ions) {
           n_pairs[0] = LeaveOutPairs(domain, n_old);
         }
+        if (reload_cells > 0) {
+          reloaded[2] = domain.species[0].npart() - n_old[0] - n_pairs[1];
+          reloaded[3] = n_pairs[1];
+          LendNumbers(domain, numbers);
+        }
+      }
+      if (reload_cells > 0) {
+        SettleRegion(domain, removed);
+        metadomain.CommunicateFields(domain, Comm::E | Comm::B);
+        SumOverRanks(reloaded, 4);
       }
       SumOverRanks(n_pairs, 2);
       ions_waiting   -= n_pairs[0];
@@ -1166,6 +1670,7 @@ namespace user {
       const auto shift      = WindowCells(time_end) - WindowCells(time);
       const auto n_left_out = pairs_left_out;
       const auto n_harris   = harris_pairs;
+      std::fill_n(reloaded, 4, 0);
       if (shift > 0) {
         raise::ErrorIf(shift != window_shift,
                        "shock_csheet: piston moved more than one window shift "
@@ -1186,7 +1691,20 @@ namespace user {
                                 count_start,
                                 ions_waiting));
       }
-      if (csheet != CSheet::none and (first_step or harris_pairs > n_harris)) {
+      if (reload_cells > 0) {
+        if (first_step or shift > 0) {
+          info::Print(fmt::format("reload region at t = %.2f: %u electrons and %u "
+                                  "ions taken out at x_max, %u background and %u "
+                                  "Harris pairs loaded (this run: from t = %.2f on)",
+                                  time_end,
+                                  reloaded[0],
+                                  reloaded[1],
+                                  reloaded[2],
+                                  reloaded[3],
+                                  count_start));
+        }
+      } else if (csheet != CSheet::none and
+                 (first_step or harris_pairs > n_harris)) {
         info::Print(fmt::format("Harris pairs at t = %.2f: %u came in at x_max "
                                 "(%u since t = %.2f)",
                                 time_end,

@@ -16,12 +16,17 @@ next](#a-lumi-sized-run): 96 x 40 `d_i`, `ppc0 = 64`, 20/`Omega_ci`, 2.3 h on on
 node.
 
 Tilted sheets ([tests](#tests-of-the-tilted-sheets)): a pair at 30 to 90 deg loads as
-derived, sheets along x hold for the 4/`Omega_ci` tested, and what comes in at `x_max` is
+derived, sheets along x hold for the 10/`Omega_ci` tested, and what comes in at `x_max` is
 as good as what was loaded. A shock that meets sheets at 45 deg makes both tear about
-0.5/`Omega_ci` after it has passed.
+0.5/`Omega_ci` after it has passed. Field and current can be turned [out of the
+plane](#field-and-current-turned-about-the-normal-clock), up to sheets that carry their
+current in the plane and cannot tear there; that needs a [region at
+`x_max`](#the-reload-region) that is loaded anew at every shift of the window. Such sheets
+kink instead: those of 1 `d_i` slowly enough for the long runs, those of 0.5 `d_i` not.
 [Ready](#runs-for-lumi-and-hortense-tilted-sheets), not run yet: sheets at 30, 60 and 75
-deg. With [load balancing](#load-balancing-and-sorting) each takes 4-5 h on one LUMI-G
-node or 35-45 h on one node of Hortense, instead of 9-10 h or 85-100 h.
+deg, at 60 deg also with `clock = 90`. With [load balancing](#load-balancing-and-sorting)
+each takes 4-5 h on one LUMI-G node or 35-45 h on one node of Hortense, instead of 9-10 h
+or 85-100 h.
 
 The piston, the moving window, the `MATCH` layer, the refresh band, the compensation of
 stopped ions and the restart guard are those of `shock_piston`; its README describes them
@@ -104,6 +109,7 @@ them, so its sheet starts without the current that its field needs.
 | `MATCH` layer at `x_max` | damped towards the profile at each node | - |
 | new window slab | profile | background + Harris population of the slab |
 | refresh band | - | new momenta from the local mixture: Harris with probability `n_h / (1 + n_h)`, `n_h = n_cs sech^2(...)`, background otherwise |
+| [reload region](#the-reload-region), instead of the slab and the band | `E_y = E_z = 0`, `B_z` the profile, `E_x` from the charge | all taken out; background + Harris population of the region |
 
 The facing sheet has to start inside the initial box, at least `5 L` from `x_min` and from
 `x_max` or the `MATCH` layer there (checked). In normal runs the slab, the `MATCH`
@@ -132,7 +138,9 @@ companions), plus:
 | `tilt` | required for `"tilted"` | angle between the normal of the sheets and x [deg], above 0 and up to 90 (sheets along x) |
 | `L` | 1 `d_i` | half-thickness; `d_i = skindepth0 sqrt(2 m_i / m_e)`, of the background |
 | `n_cs` | `1.0` | peak density of the Harris population [`n0`, both species] |
-| `Bg` | `0.0` | uniform guide field along z [`B0`]; also added to the field of `"none"` |
+| `Bg` | `0.0` | uniform guide field along z (with `clock`: along the current) [`B0`]; also added to the field of `"none"` |
+| `clock` | `0.0` | `"tilted"`: [field and current turned about the normal of the sheets](#field-and-current-turned-about-the-normal-clock) [deg], 0 to 90 (current in the plane, `B_z` reverses) |
+| `reload_width` | `0.0` (off) | [region at `x_max`](#the-reload-region) whose plasma is replaced at every shift of the window [`d_e`]; needed for `clock` > 0, unless x is periodic |
 
 For the facing sheet `Btheta` must be 90 and `Bphi` 90 or -90, and x cannot be
 periodic: a single sheet reverses the field. For tilted sheets leave both keys out: `tilt`
@@ -141,8 +149,9 @@ entity's input, write real numbers with a decimal point (`5.0`, not `5`).
 
 With sheets, every slab brings a random number of Harris pairs. The lines "Harris pairs" in
 `<name>.info` add them up (since the start, or since the last restart, which begins a new
-file), next to the lines "stopped ions" of `compensate_stopped_ions`. With both the particle
-number can be checked exactly: `shock_csheet.py shock` does it for tilted sheets.
+file), next to the lines "stopped ions" of `compensate_stopped_ions`; with a reload region
+the lines "reload region" count all that is taken out and loaded there. With them the
+particle number can be checked exactly: `shock_csheet.py shock` does it for tilted sheets.
 
 ## Build, run, analyse
 
@@ -164,7 +173,7 @@ and run with `--kokkos-num-threads=N`. (On macOS, see also the end of
 | `csheet_equilibrium.toml` | test 1: 1D, 40 `d_i`, no piston, 12/`Omega_ci` |
 | `shock_csheet_window.toml` | test 2: 1D, moving window of 96 `d_i`, sheet at 40 `d_i`, 14.4/`Omega_ci` |
 | `shock_csheet_2d_window.toml` | test 3: 2D, window of 28 x 16 `d_i`, sheet at 15 `d_i`, 6.5/`Omega_ci` |
-| `csheet_equilibrium_tilt90.toml`, `csheet_equilibrium_tilt90_L10.toml`, `shock_csheet_tilt60.toml`, `shock_csheet_tilt60_bg05.toml`, `shock_csheet_tilt30.toml`, `shock_csheet_tilt75.toml`, `gpu_test_tilted.toml` | [tilted sheets](#runs-for-lumi-and-hortense-tilted-sheets), for LUMI and Hortense |
+| `csheet_equilibrium_tilt90.toml`, `csheet_equilibrium_tilt90_L10.toml`, `shock_csheet_tilt60.toml`, `shock_csheet_tilt60_bg05.toml`, `shock_csheet_tilt60_clock90.toml`, `shock_csheet_tilt30.toml`, `shock_csheet_tilt75.toml`, `gpu_test_tilted.toml` | [tilted sheets](#runs-for-lumi-and-hortense-tilted-sheets), for LUMI and Hortense |
 
 Controls without the sheet are the same inputs with `csheet_geometry = "none"` (and
 `Bphi = -90.0` in the shock runs, so that the field at the piston is the same). For the
@@ -208,6 +217,10 @@ On tilted sheets the commands work as follows:
   are the control.
 - `crossing` is for tilted sheets only: it averages around the points where they meet the
   front ([there](#where-the-sheets-meet-the-front-crossing)).
+- With [`clock`](#field-and-current-turned-about-the-normal-clock) the axes of a sheet turn
+  with its field, and `shock` and `crossing` give the two sheets of a pair separately. At
+  `clock = 90` no field reverses in the plane, so there are no islands: `tearing` then
+  follows the null of `B_z` and gives the flux of `B_z` that the sheets have lost.
 
 `../shock_piston/acceleration.py` (energetic ions) takes these runs too, if they wrote
 ions. It then finds the front as above and leaves out which ions waves have turned back:
@@ -684,9 +697,10 @@ particles by cell, which makes the steps faster:
   spatial_sorting_interval = 50   # steps (0, the default: never)
 ```
 
-Both are on in `shock_csheet_tilt30.toml`, `tilt60`, `tilt60_bg05` and `tilt75`, and off
-in all other inputs. They work together with the moving window, the refresh band, the
-compensation of stopped ions, `setup.seed`, ions followed by number, and restarts.
+Both are on in `shock_csheet_tilt30.toml`, `tilt60`, `tilt60_bg05`, `tilt60_clock90` and
+`tilt75`, and off in all other inputs. They work together with the moving window, the
+refresh band, the compensation of stopped ions, the [reload region](#the-reload-region),
+`setup.seed`, ions followed by number, and restarts.
 
 - **What it does.** Every `interval` steps each border between two ranks moves by up to 3
   cells towards the rank with more particles, unless the fullest and the emptiest differ
@@ -702,10 +716,10 @@ compensation of stopped ions, `setup.seed`, ions followed by number, and restart
 - **`maxnpart`** can be smaller, since the particles are shared out evenly:
   [below](#runs-for-lumi-and-hortense-tilted-sheets).
 
-**Two corrections in `src/`** go with it, 13 lines in all. They are not in this branch,
-but in the patch `~/entity_output/night/load_balance.patch` (`git apply` it in the root of
-the repository). With it, `E`, `B` and the densities stay the same, bit for bit, in a run
-that both versions can do. Without it:
+**Two corrections in `src/`** go with it, 13 lines in all. They are in this branch, since
+commit 64bd22f0, but not in the `src/` on Hortense, which is that of 9dff66ae: use 32
+ranks in all there. With them, `E`, `B` and the densities stay the same, bit for bit, in a
+run that both versions can do. Without them:
 
 - A run stops with "dx2 must be equal to dx1 in 2D" when a rank is narrow and far along x.
   entity takes the cell size of each rank from its edges, in single precision, and allows
@@ -713,11 +727,11 @@ that both versions can do. Without it:
   profiles that differ in front speed, compression and width, `tilt60` and `tilt75` always
   get through with up to 64 ranks, and `tilt30` with 32. With 40 ranks one of 40 `tilt30`
   runs stops, with 48 nine in ten, at 17/`Omega_ci` or later. With 96 ranks every run
-  stops, `tilt60` typically at 3/`Omega_ci`. With the patch none does, up to 128 ranks.
+  stops, `tilt60` typically at 3/`Omega_ci`. With the corrections none does, up to 128.
 - `J` is 0 in an output that is written in a step with balancing. Here these never meet:
   outputs follow steps 1, 1965, 3929, ... and balancings multiples of 50.
 
-**Tests**, on CPUs, with the patch unless noted. Tests 4 and 5 [of the tilted
+**Tests**, on CPUs, with the corrections unless noted. Tests 4 and 5 [of the tilted
 sheets](#tests-of-the-tilted-sheets) again. Fullest rank: its particles over the average
 of all ranks, at the end and at most.
 
@@ -743,7 +757,7 @@ of all ranks, at the end and at most.
   times](#runs-for-lumi-and-hortense-tilted-sheets) come from gives at most 1.37 for 32
   ranks and 1.58 to 1.82 for 64. Sheets that came in: 2.55 `d_e`, `n_i` 1.94 `n0`, `J_z`
   18.6e-3 with 32 ranks, 2.57 `d_e`, 1.92 `n0` and 18.3e-3 with 64. The run on 32 ranks
-  did without the patch.
+  did without the corrections.
 - **Sheets that come in at `x_max`** in test 4: half-width 2.53-2.55 `d_e`, `n_i` 1.98
   `n0`, `J_z` 19.3-19.6e-3 `q0 n0 c` (2.55, 1.97 and 19.3e-3 without balancing). Density,
   `B` and temperatures behind the front and `div B` are as without it, too.
@@ -752,7 +766,11 @@ of all ranks, at the end and at most.
   rank has its own, rounded one, the more so the narrower it is.
 - **Particle number.** On 8 ranks test 5 starts with 2 pairs fewer than it should have,
   and keeps them fewer: every rank rounds the number of background pairs that it loads.
-  `shock` says so. Nothing is lost during the run.
+  `shock` says so. Nothing is lost during the run. (The injector of entity can round a
+  position up to `x_max`, and balancing in the same step would lose that pair. This pgen
+  therefore puts it into the last cell. Runs with its version of 1 January 2027 can end up
+  a few pairs short, about 10 of 4e8 in the long ones: an electron and an ion at the same
+  place, so no charge.)
 - **Restarts.** From the checkpoint of a balanced run at 2/`Omega_ci` everything goes on
   as it does without one. Switching balancing on in the restart of a run that began
   without it works as well: 300 steps later the fullest rank is at 1.12 times the average
@@ -774,7 +792,7 @@ of all ranks, at the end and at most.
   thread: nine runs of `facing`, `none` and `tilted`, two of them restarts, 300 million
   values.
 - **Two threads per rank**, and ranks of 19 cells at `x` = 950 `d_e`, where the code
-  without the patch stops: no errors.
+  without the corrections stops: no errors.
 
 **Time per step**, on 4 threads of a laptop: sorting takes 9% off in a box like one rank
 of `tilt60` behind the shock (80 x 1152 cells, 2.9 million particles: 125 ms per step
@@ -857,6 +875,75 @@ The run stops with a message unless
 
 `<name>.info` has `D` and `theta_Bn`.
 
+### Field and current turned about the normal: `clock`
+
+`setup.clock` (0 to 90 deg, default 0) turns the field that reverses and the current of
+tilted sheets about their normal, out of the plane of the simulation. With
+`t = (-s, c, 0)`, the direction along the sheets in the plane, `z = (0, 0, 1)` and
+`e = cos(clock) z - sin(clock) t`:
+
+    B = p Bmag tanh(u / L) [cos(clock) t + sin(clock) z] + Bg e
+    J and the drifts along p e
+
+- Density, temperatures, drift speeds and the pressure balance stay as they are. The part
+  of `B` in the plane is averaged over the faces as above; `B_z` does not enter `div B`.
+- **`clock = 90`**: `B_z` reverses, and the current runs along the sheets, in the plane.
+  Such sheets cannot tear here, since their islands would need a wave vector along z. They
+  show what sheets do to a shock without reconnection. What grows in the plane instead is
+  a kink of the sheets, at `L = 1 d_i` slowly ([test 8](#tests-of-the-tilted-sheets)).
+- **The shock changes too**: `cos(theta_Bn) = sin(tilt) cos(clock)` without a guide field.
+  At `clock = 90` it is the perpendicular one, `theta_Bn = 90`, at any `tilt`.
+- **Ions run ahead of it all the same**: the field in which they gyrate reverses at every
+  sheet, so they get on from one to the next, or along one. In [test
+  9](#tests-of-the-tilted-sheets) at `tilt = 60`, `clock = 90` there are 13 times as many
+  ions from the shock ahead of the front after 2.8/`Omega_ci` as without sheets. 1% of
+  them are more than 53 `d_e` ahead (without sheets: 7.5), and the farthest run at 0.23 c,
+  the front at 0.12 c. There the sheets are 5.5 `d_i` apart. Test particles
+  (`~/entity_output/clock/work/orbits.py`) in the field of
+  `shock_csheet_tilt60_clock90.toml`, where they are 20 `d_i` apart: 14 to 25% of the ions
+  that leave the front outrun it for good, and after 30/`Omega_ci` the farthest are about
+  110 `d_i` ahead.
+- The guide field runs along the current. For `clock > 0` it has a part in the plane that
+  is the same on both sides of a sheet, so `theta_Bn` is not. `<name>.info` has both
+  angles.
+- The two sheets of a pair are mirror images of each other only for `clock = 0`. At
+  `clock = 90` the electrons of the current drift towards the shock in the sheets with
+  `p = +1` and away from it in those with `p = -1`.
+- Part of the current runs along x and through `x_max`. The run therefore stops with a
+  message without the region below, unless x is periodic.
+
+### The reload region
+
+`setup.reload_width` [`d_e`] (default 0: off; 2D, with the moving window and `MATCH`). At
+every shift of the window all plasma in the last `reload_width` at `x_max` is taken out,
+and the undisturbed upstream is loaded there, not only in the new slab. The wall at
+`x_max` reflects particles, and so stops a current along x: what that does to the plasma
+stays in this region.
+
+- **Width.** It has to be wider than light goes between two shifts, `3 dx / v_p`: 6.7
+  `d_e` with 5 cells per `d_e` and `v_p = 0.09 c`. `shock_csheet_tilt60_clock90.toml`
+  takes 1.2 times that, `reload_width = 8.0`. `<name>.info` has both numbers, and a
+  warning if the region is narrower.
+- **It replaces** the refresh band and `compensate_stopped_ions`: ions from the shock that
+  get there are taken out with the rest. The run stops with a message if they are
+  combined.
+- **Fields.** In the region `E_y` and `E_z` are set to 0 and `B_z` to the profile; `B_x`
+  and `B_y` are left to the `MATCH` layer. `E_x` goes on from its value just ahead of the
+  region, with the charge that the cut has left, so that `div E = rho` holds. This field
+  would go on to `x_max` and ring there, so the new electrons are moved along x, by some
+  hundredths of a cell, such that `E_x` ends at the edge of the region, within the width
+  of a particle. Taken to 0 over 2, 4, 8 or 12 cells instead of one, it leaves more noise
+  ahead of the region, the more the longer.
+- **Ranks.** The region can lie on several ranks, and the ranks can be balanced.
+- **Particle number.** The lines "reload region" in `<name>.info` give the electrons and
+  ions taken out and the pairs loaded at every shift. `shock` counts with them;
+  `downstream_cut.py check` does not know them.
+- **Ions followed by number.** Each rank has 4.3e9 numbers. If the last one gave one to
+  every ion it ever loads, `tilt30` would take 3.2e9 of them in 30/`Omega_ci`, and a
+  longer or larger run too many. So the region only lends its numbers: an ion gets one of
+  its own at the first shift after it has left the region, and the lent ones are used
+  again. In the region the same number can therefore be another ion in the next output.
+
 ### What the boundaries do to tilted sheets
 
 Field and sheets cross the boundaries in x, which those of the facing sheet do not:
@@ -895,16 +982,8 @@ Field and sheets cross the boundaries in x, which those of the facing sheet do n
   current of the sheets, so a long empty gap (fixed box) will not hold this field; use
   the moving window. Next to the piston the sheets lose more flux than elsewhere (in
   test 4 within about 7 `d_e`); `shock` and `tearing` leave that plasma out.
-
-- **The field cannot reverse out of the plane yet.** Turning the field and the current of
-  the sheets about their normal (`setup.clock`) was tried. The loaded state is right, but
-  part of the current then flows along x and ends at `x_max`, where the particles are
-  reflected: at every shift of the window a charge stays behind, and the plasma comes in
-  with stripes of `E_x` up to 0.7 `B0`. In test 4 with the field turned by 90 deg the sheets
-  that come in are 3.7 `d_e` wide at `tilt = 60` and 2.9 at `tilt = 30` instead of 2.5,
-  and have lost 34% and 19% of their current density. It needs an `x_max` that plasma
-  can flow through. The prototype and the options are in `~/entity_output/night/`
-  (`REPORT.md`).
+- **A current along x** ends at `x_max`, since the particles are reflected there. So the
+  field can only be turned out of the plane with the [reload region](#the-reload-region).
 
 The window has to hold the ions that run ahead of the shock along `B`. In 1D runs of
 `shock_piston` (`theta_Bn` = 15 to 45, no sheets, `ppc0 = 64`) the first ones need
@@ -925,7 +1004,9 @@ million values. With `"none"` and a uniform upstream, `gpu_test_oblique.toml` of
 `shock_piston` (`theta_Bn = 30`, `compensate_stopped_ions`, times of the last reflection
 off the piston; 9924 pairs left out) gives the output of that pgen bit for bit as well
 (85 million values), and with `seed = 1` the statistics and the 65 lines "stopped ions"
-of an earlier run of it, all that is left of that run.
+of an earlier run of it, all that is left of that run. With `clock` and `reload_width`
+off, the output is again the same as before they were added: nine runs, among them tilted
+ones, with stopped ions, and restarts, 300 million values.
 
 **2. The loaded state** follows the derivation. One step with `ppc0 = 512`, `D` = 10.4
 to 10.7 `L`; means over the plasma within 1 `d_e` of the centre of both sheets, and for
@@ -946,6 +1027,14 @@ everything changed (`tilt = 70`, `L = 2`, `n_cs = 2`, `Bg = 0.5`, `Bmag = 1.2`,
 `B0/d_e`, which is round-off, also across the periodic edge in y; only the first column
 at `x_min` differs (1.5 to 3.4 `B0/d_e`, `CONDUCTOR`).
 
+With [`clock`](#field-and-current-turned-about-the-normal-clock), the same for `tilt`,
+`clock` = 30, 90; 60, 90; 60, 45; 45, 30; 90, 60 and a run with everything changed (70, 35
+and the other values above): every component of `B` is within 2.2e-5 `B0` of the formula and
+`|div B|` at most 1.2e-5 `B0/d_e`. In the first five the density is 1.944 to 1.951 `n0`
+(derived 1.945 to 1.951), the current along `e` 18.80 to 19.05 (18.89 to 19.02) with errors
+of 0.05 to 0.07, that along the other two directions 0 to 0.09, and the total pressure 7.44
+to 7.47 at the centre (7.460) and 7.46 to 7.47 beyond 4 `L` (7.468).
+
 **3. At rest the sheets hold.** `tilt = 90`, x and y periodic, no piston: 50 x 500 cells
 (10 x 100 `d_e`, 5 cells per `d_e`), `L = 1 d_i`, `D = 10 L`, `ppc0 = 64`, 4/`Omega_ci`
 (30 min on 3 threads). `shock_csheet.py equilibrium`, averages over both sheets and over
@@ -961,9 +1050,9 @@ the first and the last 1/`Omega_ci`; for comparison test 1 (1D, `ppc0 = 512`,
 | `T_e` at the centre | +0.7% | +0.7% | -0.3%; +3.8% |
 | reconnected flux, largest [`B0 d_e`] | 0.04 | 0.05 | – |
 
-The box is only 10 `d_e` long along the sheets, too short for them to tear. Whether long
-ones do is for [`csheet_equilibrium_tilt90.toml`](#runs-for-lumi-and-hortense-tilted-sheets)
-to show.
+The box is only 10 `d_e` long along the sheets, too short for them to tear. Those of test 8
+with `clock = 0`, 50 `L` long, do not within 10/`Omega_ci`;
+[`csheet_equilibrium_tilt90.toml`](#runs-for-lumi-and-hortense-tilted-sheets) goes on to 30.
 
 **4. A shock into sheets at 45 deg.** 360 x 252 cells (a window of 24 x 16.8 `d_i`), `D`
 = 29.7 `d_e` = 11.9 `L`, `ppc0 = 16`, to 3/`Omega_ci` (16 min on 3 threads). Figures:
@@ -1055,11 +1144,168 @@ above; in the full table nothing changes by more than 0.02 `B0 d_e`, since it no
 before for three runs of `shock_piston` (1D at 30 and 60 deg, 2D at 30 deg). An output
 of the size of the LUMI runs takes `tearing` about a second.
 
-**7. The input.** 25 wrong or unusual inputs: each one is refused with its message, or
-accepted, as it should be.
+With `clock` = 45 and 60, without and with a guide field of 0.3 to 0.5 `B0`, `tearing` finds
+all islands of the same kind, to 3 `d_e`, with their flux to 2.5%; at `clock = 90` it finds
+the loss of a made-up decay of `B_z` to 0.3%. For five runs without `clock` (facing and
+tilted, shocks and at rest) the nine reports of the four commands are the same, character by
+character, as those of the script before this was added.
 
-**Not tested:** GPUs; 3D; how much the `MATCH` layer reflects; whether sheets at rest tear
-in a box long enough for it.
+**7. The input.** 25 wrong or unusual inputs, and 13 more with `clock` and `reload_width`:
+each one is refused with its message, or accepted, as it should be.
+
+**8. At rest with the current in the plane** (`tilt = 90`, `clock = 90`). Without piston,
+periodic in x and y, `ppc0 = 16`: sheets of `L = 0.5 d_i` in a box of 126 x 52 `d_e` and
+of `L = 1 d_i` in one of 252 x 104 `d_e`, each as long as four waves with `k L = 0.5`.
+Figure: [`figures/at_rest_clock90.png`](figures/at_rest_clock90.png). Means over both
+sheets; the centre is within `L / 2` of the null line of `B_z`, outside is beyond 4 `L`:
+
+| | loaded | t = 1/`Omega_ci` | 2 | 5 | 10 | 15 | 20 | 30 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`L = 0.5 d_i`**: half-width along the null line [`L`] | 1.00 | 1.03 | 1.08 | 1.16 | 1.31 | - | - | - |
+| null line, rms about its mean [`L`] | 0.00 | 0.03 | 0.04 | 0.08 | 0.26 | - | - | - |
+| `n_i` at the centre [`n0`] | 1.91 | 1.87 | 1.82 | 1.75 | 1.66 | - | - | - |
+| `T_e` there [1e-3 `m_e c^2`] | 3.80 | 3.99 | 4.13 | 4.44 | 4.66 | - | - | - |
+| `T_i` there | 4.62 | 4.60 | 4.62 | 4.63 | 4.68 | - | - | - |
+| `E_x`, `E_y` there; outside [1e-3 `B0` rms] | - | 71; 79 | 73; 81 | 77; 83 | 84; 85 | - | - | - |
+| `B` about its mean there; outside | - | 52; 49 | 56; 49 | 80; 50 | 187; 52 | - | - | - |
+| **`L = 1 d_i`**: half-width along the null line [`L`] | 1.00 | 1.00 | 1.01 | 1.04 | 1.07 | 1.10 | 1.14 | 1.22 |
+| null line, rms about its mean [`L`] | 0.00 | 0.02 | 0.02 | 0.03 | 0.05 | 0.08 | 0.12 | 0.26 |
+| `n_i` at the centre [`n0`] | 1.92 | 1.92 | 1.89 | 1.85 | 1.80 | 1.77 | 1.74 | 1.68 |
+| `T_e` there [1e-3 `m_e c^2`] | 3.76 | 3.84 | 3.90 | 4.03 | 4.19 | 4.29 | 4.36 | 4.49 |
+| `T_i` there | 4.00 | 4.00 | 4.00 | 4.02 | 4.06 | 4.10 | 4.15 | 4.24 |
+| `E_x`, `E_y` there; outside [1e-3 `B0` rms] | - | 70; 80 | 71; 82 | 75; 84 | 78; 85 | 81; 86 | 82; 87 | 85; 88 |
+| `B` about its mean there; outside | - | 49; 49 | 50; 49 | 53; 50 | 64; 52 | 81; 52 | 112; 54 | 194; 54 |
+
+- **They kink.** The null line begins to swing, and the swing grows exponentially: with
+  `L = 0.5 d_i` at 0.31 `Omega_ci` for `k L` = 0.5 to 0.9 (from 4 to 10/`Omega_ci`), with
+  `L = 1 d_i` at 0.12 `Omega_ci` for `k L` = 0.5 to 1.5 (from 5 to 20/`Omega_ci`) and at
+  0.08 `Omega_ci` after that.
+- **The kink is an instability; most of the slow widening is noise.** With twice the
+  particles (`L = 0.5 d_i`) the kink grows as fast, at 0.33 `Omega_ci`, and gets as
+  strong. The fluctuations of `E` are 0.7 times as strong at all times, as those of noise
+  have to be. The widening along the null line is 0.58 times as large, the rise of `T_e`
+  0.7 times: if the part of the noise goes as 1/`ppc0`, it makes 26 of the 31% and 13 of
+  the 23% after 10/`Omega_ci`.
+- **`E`** fluctuates in and next to the sheets as in the plasma outside, at any time.
+  Lower-hybrid waves at their flanks, if there are any, stay below the noise.
+- **Without a current in the plane** (`clock = 0`) the sheets neither kink nor tear in
+  10/`Omega_ci`: the null line swings by 0.02 to 0.03 `L` all the time, and the flux along
+  it stays in the noise. With `L` = 0.5 and 1 `d_i` they widen by 9 and 2%, instead of 31
+  and 7%, and `T_e` rises by 8 and 5%, instead of 23 and 11%. A likely reason is that the
+  noise of `E_x` and `E_y` brakes electrons that drift in the plane, like a resistivity,
+  but not those that drift across it. (The widening then goes as `t / L^2`; with
+  `L = 1 d_i` it is indeed 4 times smaller after the same time.)
+
+| | `L = 0.5 d_i`, `clock = 90` | `L = 0.5 d_i`, `clock = 90`, `ppc0 = 32` | `L = 0.5 d_i`, `clock = 0` | `L = 1 d_i`, `clock = 90` | `L = 1 d_i`, `clock = 0` |
+| --- | --- | --- | --- | --- | --- |
+| half-width along the null line [`L`] | 1.31 | 1.18 | 1.09 | 1.07 | 1.02 |
+| null line, rms about its mean [`L`] | 0.26 | 0.24 | 0.03 | 0.05 | 0.02 |
+| `n_i` at the centre [`n0`] | 1.66 | 1.73 | 1.83 | 1.80 | 1.87 |
+| `T_e` there [1e-3 `m_e c^2`] | 4.66 | 4.41 | 4.09 | 4.19 | 3.95 |
+| `T_i` there | 4.68 | 4.65 | 4.70 | 4.06 | 4.05 |
+| `E_x`, `E_y` there; outside [1e-3 `B0` rms] | 84; 85 | 55; 59 | 77; 85 | 78; 85 | 75; 85 |
+| `B` about its mean there; outside | 187; 52 | 182; 35 | 55; 52 | 64; 52 | 52; 52 |
+
+**Which `L` is safe.** In the long runs a sheet waits for up to 30/`Omega_ci`. They have
+11 times as many particles per `d_e^2` as this test, so noise 3.3 times weaker, and a kink
+that starts as much smaller. With `L = 1 d_i` the null line should then swing by about 0.1
+`L` after 30/`Omega_ci`, instead of 0.26 `L` here, and the sheet should be about 5% wider,
+instead of 22%, if the widening divides into noise and the rest as with `L = 0.5 d_i`.
+That is safe. With `L = 0.5 d_i` the swing passes 0.1 `L` after 6/`Omega_ci` here and
+after about 10 in the long runs: not safe.
+
+**9. The reload region.** `L = 2.5`, a window of 360 columns (120 `d_e`), `ppc0 = 16`, to
+3/`Omega_ci`, on 6 or 8 ranks that are balanced every 20 steps and sorted every 50;
+`reload_width = 13.33`, 1.2 times the 11.11 `d_e` that light goes between two shifts.
+
+*A current through `x_max`.* The sheets that came in, 20 to 40 `d_e` from `x_max` and more
+than 10 `d_e` ahead of the front, at 1.1 to 2.9/`Omega_ci`: those with `p = +1`, then
+those with `p = -1`. For comparison two runs without the region, which now stop with a
+message:
+
+| | derived | `tilt = 60`, `clock = 90` | `tilt = 30`, `clock = 90` | `tilt = 60`, `clock = 45`, `Bg = 0.5` | no region: `tilt = 60`, `clock = 90` | no region: `tilt = 30`, `clock = 90` |
+| --- | --- | --- | --- | --- | --- | --- |
+| half-width [`d_e`] | 2.50 | 2.58; 2.47 | 2.61; 2.55 | 2.54; 2.55 | 3.90; 3.59 | 3.03; 2.93 |
+| `n_i` within 1 `d_e` of the centre [`n0`] | 1.95 | 1.93; 1.90 | 1.92; 1.91 | 1.92; 1.93 | 2.08; 1.71 | 1.86; 1.68 |
+| `n_e` there | 1.95 | 1.93; 1.90 | 1.92; 1.91 | 1.92; 1.93 | 1.69; 2.11 | 1.63; 1.92 |
+| current there [1e-3 `q0 n0 c`] | 19.0 | 18.7; 19.6 | 18.6; 19.0 | 18.8; 18.8 | 11.8; 12.9 | 15.1; 15.4 |
+| `T_e` there [1e-3 `m_e c^2`] | 3.82 | 3.87; 4.71 | 3.88; 3.97 | 3.81; 3.94 | 4.24; 4.84 | 4.04; 4.21 |
+| `E_x`, `E_y`, `E_z` in them [1e-3 `B0` rms] | – | 64, 62, 12 | 55, 56, 13 | 55, 54, 19 | 295, 69, 22 | 159, 61, 22 |
+| the same in sheets of the start, same times | – | 67, 64, 14 | 56, 57, 15 | 56, 55, 20 | 147, 68, 23 | 87, 59, 22 |
+| residual of Gauss's law in plasma that came in [`n_e0` rms] | – | 1e-4 (on 8 ranks) | 1e-6 | 1e-6 | 0.17 | 0.10 |
+| particle number off by | – | 0 in 30 outputs | 0 in 30 outputs | 0 in 30 outputs |  |  |
+
+Width, density and current are within 4.4% of the derived ones in every sheet. `T_e` in
+the sheets with `p = -1` at `clock = 90` is higher, because electrons from the shock run
+up these sheets. Gauss's law holds to the precision of the numbers, 1e-6, on 6 ranks. On 8
+the last rank is narrower than the `MATCH` layer. entity does not apply the layer to the
+ghost cells at a border between two ranks inside it, and this leaves up to 1e-3 `n_e0` in
+one column per shift, with and without the region. That is harmless (the charge fluctuates
+by 0.03 `n_e0`); `~/entity_output/clock/match_ghosts.patch` cures it.
+
+*No current through `x_max`.* [Tests 4 and 5](#tests-of-the-tilted-sheets) with the
+region, against the same runs with the refresh band and, for test 5,
+`compensate_stopped_ions`. In test 5 (`tilt = 60`, a window of 60 `d_e`, to 4/`Omega_ci`)
+many ions from the shock reach `x_max`; its sheets are those 21 to 30 `d_e` from there, in
+the three outputs before these ions fill the box.
+
+| | test 4: band | test 4: region | test 5: band | test 5: region |
+| --- | --- | --- | --- | --- |
+| front of `n_i` averaged over y; over the rows [`v_p`] | 1.29 ± 0.02; 1.42 ± 0.01 | 1.29 ± 0.02; 1.42 ± 0.01 | 1.18 ± 0.10; 1.24 ± 0.08 | 1.22 ± 0.06; 1.28 ± 0.04 |
+| `n_i` [`n0`], `T_i`, `T_e` [`T0`] behind it | 2.98, 10.9, 2.51 | 2.98, 10.9, 2.51 | 3.19, 10.8, 2.73 | 3.01, 11.0, 2.68 |
+| sheets that came in: half-width [`d_e`] | 2.48; 2.52 | 2.52; 2.51 | 2.54; 2.53 | 2.54; 2.51 |
+| `n_i` within 1 `d_e` of the centre [`n0`] | 1.94; 1.95 | 1.93; 1.92 | 1.97; 1.98 | 1.97; 1.96 |
+| current there [1e-3 `q0 n0 c`] | 19.0; 18.5 | 18.7; 18.9 | 17.4 ± 1.4; 18.6 ± 1.9 | 19.5 ± 1.8; 21.5 ± 1.7 |
+| `T_e` there [1e-3 `m_e c^2`] | 3.85; 3.83 | 3.83; 3.81 | 4.40; 4.58 | 4.47; 4.55 |
+| `E_x`, `E_y`, `E_z` between the sheets [1e-3 `B0` rms] | 63, 62, 29 | 59, 59, 22 | 58, 53, 23 | 57, 44, 13 |
+| `T_e` between the sheets [1e-3 `m_e c^2`] | 4.95 | 4.88 | 6.45 | 6.14 |
+| density within 8 `d_e` of `x_max` over that loaded, lowest mean over 0.5/`Omega_ci` | 1.00 | 1.00 | 0.54 | 1.00 |
+| residual of Gauss's law in plasma that came in [`n_e0` rms] | 0.019 | 1e-4 | 0.014 | 4e-4 |
+| particle number off by | 0 in 30 outputs | 0 in 30 outputs | 2 in 40 outputs (rounding at the start) | 0 in 40 outputs |
+
+The shock and the sheets are the same within their scatter; what comes in is cleaner. (In
+plasma of the start of the same age `E_x`, `E_y`, `E_z` are 55, 55, 22 in test 4.)
+
+*Width.* `tilt = 60`, `clock = 90` with regions of 0.5, 1, 1.2 and 1.5 times `3 dx / v_p`:
+
+| `reload_width` over `3 dx / v_p` | 0.5 | 1 | 1.2 | 1.5 |
+| --- | --- | --- | --- | --- |
+| half-width [`d_e`] | 2.56; 2.51 | 2.56; 2.51 | 2.58; 2.47 | 2.56; 2.42 |
+| `n_i` within 1 `d_e` of the centre [`n0`] | 1.90; 1.89 | 1.93; 1.90 | 1.93; 1.90 | 1.94; 1.93 |
+| `n_e` there | 1.90; 1.90 | 1.93; 1.90 | 1.93; 1.90 | 1.94; 1.92 |
+| current there [1e-3 `q0 n0 c`] | 18.9; 19.4 | 18.8; 19.0 | 18.7; 19.6 | 18.5; 19.6 |
+| `E_x`, `E_y`, `E_z` between the sheets [1e-3 `B0` rms] | 56, 57, 12 | 58, 58, 12 | 59, 60, 14 | 66, 62, 20 |
+| `T_e` between the sheets [1e-3 `m_e c^2`]; the same in plasma of the start | 4.52; 4.86 | 4.77; 4.87 | 4.82; 4.86 | 4.87; 4.87 |
+| front of `n_i` averaged over y; over the rows [`v_p`] | 1.33; 1.37 | 1.33; 1.37 | 1.34; 1.36 | 1.34; 1.36 |
+| particle number off by, in 30 outputs | 0 | 0 | 0 | 0 |
+
+The shock is the same at every width, and the sheets are within 3.3% of the derived ones.
+A narrow region does let a cooling of the electrons through: the `MATCH` layer, 20 `d_e`
+wide, absorbs the waves of the plasma's own noise. That gets weaker with more particles.
+In a window of 60 `d_e` without sheets, with the resolution, `ppc0 = 64` and
+`reload_width = 8.0` of the long runs, `T_e` of what comes in is 4.87, against 4.95 as
+loaded and 4.90 in plasma of the start; with `ppc0 = 16` it is 4.70, against 4.96 and
+4.79.
+
+*Restart.* The run with 1.5 times the width again from its checkpoint at 1.5/`Omega_ci`,
+on 8 balanced ranks: over the same times its sheets are 2.58; 2.42 `d_e` wide, against
+2.55; 2.41 in the run that it continues, the fronts differ by 0.0 ± 0.1 `d_e`, and the
+particle number is off by 0 in 14 outputs. All 711,807 followed ions that had left the
+region by 1.4/`Omega_ci` are found again at 2.8/`Omega_ci`, none faster than 0.25 c.
+
+*Region on two ranks.* On 16 ranks the last one has 22 columns and the region 40. Over the
+first seven shifts the noise ahead of the region is that of a run on one process, the
+particle number is off by 0 in 9 outputs, and of the followed ions that have left the
+region none is mixed up.
+
+*Without tilted sheets.* `"none"` and `"facing"` with the same region (360 x 96 cells, 6
+ranks): in plasma that came in the density is within 0.5% of the loaded one, `T_e` within
+1% and `E` within a few percent of plasma of the start; the residual of Gauss's law is
+1e-6 `n_e0`, and the particle number is off by 0 in 30 outputs.
+
+**Not tested:** GPUs; 3D (the reload region refuses it); how much the `MATCH` layer
+reflects; whether sheets at rest tear after more than 10/`Omega_ci`; `clock` with a shock
+for longer than 3/`Omega_ci`.
 
 ### Where the sheets meet the front: `crossing`
 
@@ -1081,6 +1327,8 @@ python shock_csheet.py crossing shock_csheet_tilt60 --control phaseC_s3_c5_windo
   table for the plasma 1 to 6 `d_i` behind the front, with the place of the front itself.
   The two sheets are mirror images of each other (z to -z), so `B_x`, `B_y`, `J_z` and
   `V_z` are multiplied by the polarity `p` of the sheet, and both are averaged together.
+  With [`clock`](#field-and-current-turned-about-the-normal-clock) they are not: each has
+  its own maps and tables then, and the current is that along the current of the sheet.
 - **The ions** that are followed by number, in the groups and with the definitions of
   `acceleration.py` (group shock): where along the front, from the nearest crossing point,
   an ion first meets it, and for each of 11 bins the share of these ions that leave the
@@ -1144,10 +1392,10 @@ have only been tested on made-up data.
 
 Not run yet: the long ones have only been started locally, with `ppc0 = 2`. Fields and
 Harris pairs are as derived. The shocks ran for two shifts of the window with balancing
-and sorting on, on 8 ranks and on 32 or 64: there the particle number is exact in the
-first, the middle and the last step. Nothing of this pgen has been tested on GPUs. Build
-it with `-D deposit=esirkepov -D shape_order=3`; the pgen does not check that. In this
-order:
+and sorting on, on 8 ranks and on 32 or 64 (`tilt60_clock90`: for three, on 32): there the
+particle number is exact in the first, the middle and the last step. Nothing of this pgen
+has been tested on GPUs. Build it with `-D deposit=esirkepov -D shape_order=3`; the pgen
+does not check that. In this order:
 
 1. **`gpu_test_tilted.toml`**, on one GPU and on four: the shock at `tilt = 60` on a
    coarser grid (180 x 192 cells, 3 per `d_e`, `L = 0.5 d_i`, `ppc0 = 32`), up to
@@ -1167,6 +1415,18 @@ order:
    `compensate_stopped_ions`.
 4. **`shock_csheet_tilt60_bg05.toml`**, the same with a guide field of 0.5 `B0`, and
    **`tilt30`** and **`tilt75`**.
+5. **`shock_csheet_tilt60_clock90.toml`**: `tilt60` with [field and current turned by 90
+   deg](#field-and-current-turned-about-the-normal-clock), so the same sheets without
+   reconnection, and with a [reload region](#the-reload-region) of 8 `d_e` at `x_max`. The
+   shock is perpendicular, `theta_Bn = 90`. The one without sheets is
+   `phaseC_s3_c5_window.toml` of `shock_piston` (`B` along z as here, but 20/`Omega_ci`, 10
+   `d_i` high, without ions followed by number), not `th30_ly40`. For one of the same size, with ions followed by
+   number, take this input with `csheet_geometry = "none"`, `Btheta = 90.0`, `Bphi = 0.0`
+   and without `tilt` and `clock`. Sheets of 1 `d_i` last for the up to 30/`Omega_ci` that
+   they wait for the shock ([test 8](#tests-of-the-tilted-sheets)). Keep the window of
+   200 `d_i`, although no field line leads ahead of a perpendicular shock: [ions run ahead
+   of this one](#field-and-current-turned-about-the-normal-clock), by up to about 110 `d_i`
+   after 30/`Omega_ci`.
 
 ```bash
 /path/to/build/src/entity.xc -input gpu_test_tilted.toml
@@ -1192,13 +1452,13 @@ same. `check` does not know the Harris pairs and gives their number (about 240,0
 missing. Clearly fewer pairs left out would mean that ions were stopped but not counted.
 Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12 ms.
 
-| | `tilt60`, `tilt60_bg05` | `tilt30` | `tilt75` | at rest, `L = 1 d_i` | at rest, `L = 2 d_i` |
+| | `tilt60`, `tilt60_bg05`, `tilt60_clock90` | `tilt30` | `tilt75` | at rest, `L = 1 d_i` | at rest, `L = 2 d_i` |
 | --- | --- | --- | --- | --- | --- |
 | box [`d_i`] | 200 x 46 | 96 x 80 | 200 x 42 | 20 x 40 | 40 x 40 |
 | cells, 5 per `d_e` | 5000 x 1152 | 2400 x 2000 | 5000 x 1040 | 500 x 1000 | 1000 x 1008 |
-| `D` [`d_e`]; `theta_Bn` [deg] | 99.8; 30 (with `Bg`: 39) | 100.0; 60 | 100.5; 15 | 100.0; – | 100.8; – |
+| `D` [`d_e`]; `theta_Bn` [deg] | 99.8; 30 (with `Bg`: 39, with `clock`: 90) | 100.0; 60 | 100.5; 15 | 100.0; – | 100.8; – |
 | sheets that the shock meets, at any `y` | 4-5 | 8 | 2-3 | – | – |
-| the same shock without sheets (`shock_piston`) | `th30_ly40` | `th60` | `th15` | – | – |
+| the same shock without sheets (`shock_piston`) | `th30_ly40` (with `clock`: `phaseC_s3_c5_window`) | `th60` | `th15` | – | – |
 | particles at the start; at the end | 4.1e8; 6.8e8 | 3.4e8; 8.1e8 | 3.7e8; 6.1e8 | 3.5e7 | 7.7e7 |
 | ions in the fullest rank at the end: 8 ranks; 32 ranks | 4.5e7; 1.2e7 | 5.4e7; 1.6e7 | 4.1e7; 1.1e7 | 1.8e7 (1 rank) | 3.9e7 (1 rank) |
 | LUMI, 8 GPUs | 4.6 h | 4.8 h | 4.1 h | 2.4 h on 1, 0.9 h on 4 | 4.9 h on 1, 1.5 h on 4 |
@@ -1217,11 +1477,12 @@ Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12
   particles; these reach 1e8. Hortense: 63 ns per particle on the fullest rank, as in the
   run of test 3 with `L_y = 20 d_i` there (12.3 h on one node). Sorting may take another
   tenth off; that is not in these numbers.
-- **On Hortense** take 32 ranks of 4 threads per node, the fastest of the layouts tried
-  there (16 x 8 takes 10% longer, 8 x 16 14%). One node is the cheapest and stays below
-  the limit of 72 h; without load balancing none of the three shocks would. More ranks
-  along x pay less and less, because ranks get no narrower than about 10 cells; `tilt30`
-  needs the patch for `src/` with 64 ranks.
+- **On Hortense** take one node per shock, with 32 ranks of 4 threads in all, the fastest
+  of the layouts tried there (16 x 8 takes 10% longer, 8 x 16 14%). One node is the
+  cheapest and stays below the limit of 72 h; without load balancing none of the three
+  shocks would. More ranks along x pay less and less, because ranks get no narrower than
+  about 10 cells, and they need the [corrections in `src/`](#load-balancing-and-sorting),
+  which Hortense does not have: `tilt30` stops without them on 64 ranks.
 - **`maxnpart`** in the inputs is for 8 ranks without load balancing. With it, 7e7 is
   enough on 8 ranks. With 32 ranks use 2e7 (`tilt30`: 2.5e7), and with 64 half of that:
   this takes 75 to 95 GB on a node, and the values scaled from 8 ranks (6e7) 220 GB.
@@ -1235,12 +1496,20 @@ Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12
   it, checkpoints above 2 GiB per rank are damaged. Two are kept, and there are three
   while a new one is written.
 - **Continuing a run** (`-continue`): entity starts a new `<name>.info`, so copy the old
-  one first. The lines "Harris pairs" and "stopped ions" begin again at 0, and `shock`
-  checks the particle number from there on.
+  one first. The lines "Harris pairs", "stopped ions" and "reload region" begin again, and
+  `shock` checks the particle number from there on.
 - **Length.** In `tilt60` and `tilt75` ions run ahead of the shock along `B`, hence the
-  200 `d_i` ([see above](#what-the-boundaries-do-to-tilted-sheets)). At `theta_Bn = 60`
-  none do in 1D without sheets, hence the 96 `d_i` of `tilt30`. That the sheets do not
-  change this is an assumption: watch the lines "stopped ions" in `<name>.info`.
+  200 `d_i` ([see above](#what-the-boundaries-do-to-tilted-sheets)); in `tilt60_clock90`
+  from sheet to sheet. At `theta_Bn = 60` none do without sheets, hence the 96 `d_i` of
+  `tilt30`. Sheets let some through there too. In a test at `tilt = 30` with sheets 5
+  `d_i` apart (to 3/`Omega_ci`), 99% of the ions ahead of the front are within 37 `d_e` of
+  it, without sheets within 9. Test particles in the field of `tilt30`, whose sheets are
+  20 `d_i` apart, give 60 to 90 `d_e` after 30/`Omega_ci`, and one ion in a thousand
+  outruns the front for good. That fits in, with `x_max` 50 `d_i` ahead of a front at 1.34
+  `v_p`. In the test, however, the front runs at 1.6 `v_p` from 1/`Omega_ci` on, without
+  sheets at 1.3. If `tilt30` did so to the end, 15 `d_i` would be left: look at the front
+  (`shock`) after the first third of the run, and at the lines "stopped ions" in
+  `<name>.info`.
 - **`acceleration.py`** keeps all ions of a run in memory: about 20 GB for each of these.
 
 ```bash
