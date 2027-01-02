@@ -16,7 +16,7 @@ next](#a-lumi-sized-run): 96 x 40 `d_i`, `ppc0 = 64`, 20/`Omega_ci`, 2.3 h on on
 node.
 
 Tilted sheets ([tests](#tests-of-the-tilted-sheets)): a pair at 30 to 90 deg loads as
-derived, sheets along x hold for the 10/`Omega_ci` tested, and what comes in at `x_max` is
+derived, sheets along x hold for the 30/`Omega_ci` tested, and what comes in at `x_max` is
 as good as what was loaded. A shock that meets sheets at 45 deg makes both tear about
 0.5/`Omega_ci` after it has passed. Field and current can be turned [out of the
 plane](#field-and-current-turned-about-the-normal-clock), up to sheets that carry their
@@ -898,11 +898,12 @@ tilted sheets about their normal, out of the plane of the simulation. With
   9](#tests-of-the-tilted-sheets) at `tilt = 60`, `clock = 90` there are 13 times as many
   ions from the shock ahead of the front after 2.8/`Omega_ci` as without sheets. 1% of
   them are more than 53 `d_e` ahead (without sheets: 7.5), and the farthest run at 0.23 c,
-  the front at 0.12 c. There the sheets are 5.5 `d_i` apart. Test particles
-  (`~/entity_output/clock/work/orbits.py`) in the field of
-  `shock_csheet_tilt60_clock90.toml`, where they are 20 `d_i` apart: 14 to 25% of the ions
-  that leave the front outrun it for good, and after 30/`Omega_ci` the farthest are about
-  110 `d_i` ahead.
+  the front at 0.12 c. There the sheets are 5.5 `d_i` apart. In the field of
+  `shock_csheet_tilt60_clock90.toml` they are 20 `d_i` apart. Test particles there
+  (`~/entity_output/clock/work/orbits_long.py`), with the front at 0.1435 c = 1.59 `v_p`
+  as in the LUMI run without sheets `phaseC_s3_c5_window`: 5 to 15% of the ions that leave
+  the front outrun it for good, and after 30/`Omega_ci` 99.9% of those ahead are within 70
+  to 83 `d_i`.
 - The guide field runs along the current. For `clock > 0` it has a part in the plane that
   is the same on both sides of a sheet, so `theta_Bn` is not. `<name>.info` has both
   angles.
@@ -1051,8 +1052,9 @@ the first and the last 1/`Omega_ci`; for comparison test 1 (1D, `ppc0 = 512`,
 | reconnected flux, largest [`B0 d_e`] | 0.04 | 0.05 | – |
 
 The box is only 10 `d_e` long along the sheets, too short for them to tear. Those of test 8
-with `clock = 0`, 50 `L` long, do not within 10/`Omega_ci`;
-[`csheet_equilibrium_tilt90.toml`](#runs-for-lumi-and-hortense-tilted-sheets) goes on to 30.
+with `clock = 0`, 50 `L` long, do not within 10/`Omega_ci`, and on Hortense those of
+[`csheet_equilibrium_tilt90.toml`](#runs-for-lumi-and-hortense-tilted-sheets), 20 `L` long,
+not within 30/`Omega_ci` either: at most 0.10 `B0 d_e` reconnected, no islands.
 
 **4. A shock into sheets at 45 deg.** 360 x 252 cells (a window of 24 x 16.8 `d_i`), `D`
 = 29.7 `d_e` = 11.9 `L`, `ppc0 = 16`, to 3/`Omega_ci` (16 min on 3 threads). Figures:
@@ -1238,10 +1240,11 @@ message:
 Width, density and current are within 4.4% of the derived ones in every sheet. `T_e` in
 the sheets with `p = -1` at `clock = 90` is higher, because electrons from the shock run
 up these sheets. Gauss's law holds to the precision of the numbers, 1e-6, on 6 ranks. On 8
-the last rank is narrower than the `MATCH` layer. entity does not apply the layer to the
+the last rank is narrower than the `MATCH` layer. entity did not apply the layer to the
 ghost cells at a border between two ranks inside it, and this leaves up to 1e-3 `n_e0` in
 one column per shift, with and without the region. That is harmless (the charge fluctuates
-by 0.03 `n_e0`); `~/entity_output/clock/match_ghosts.patch` cures it.
+by 0.03 `n_e0`). In this branch it is corrected since 51e99792 (1e-6 on 8 ranks too), in
+the `src/` on Hortense not.
 
 *No current through `x_max`.* [Tests 4 and 5](#tests-of-the-tilted-sheets) with the
 region, against the same runs with the refresh band and, for test 5,
@@ -1304,8 +1307,7 @@ ranks): in plasma that came in the density is within 0.5% of the loaded one, `T_
 1e-6 `n_e0`, and the particle number is off by 0 in 30 outputs.
 
 **Not tested:** GPUs; 3D (the reload region refuses it); how much the `MATCH` layer
-reflects; whether sheets at rest tear after more than 10/`Omega_ci`; `clock` with a shock
-for longer than 3/`Omega_ci`.
+reflects; `clock` with a shock for longer than 3/`Omega_ci`.
 
 ### Where the sheets meet the front: `crossing`
 
@@ -1404,11 +1406,10 @@ does not check that. In this order:
 2. **`csheet_equilibrium_tilt90.toml`** and **`csheet_equilibrium_tilt90_L10.toml`**: the
    sheets at rest, `L` = 1 and 2 `d_i`, 20 and 10 `L` apart, in boxes of 20 x 40 and 40 x
    40 `d_i` that are periodic in x and y, without piston, for 30/`Omega_ci`. They show
-   whether the sheets tear by themselves while they wait for the shock. Look at them
-   before starting the long runs. If the sheets of 1 `d_i` tear and those of 2 `d_i` do
-   not, run the shocks with `L = 10.0`: `tilt60` then needs 1160 rows (y from -116 to
-   116), because the sheets have to be 10 `L` apart; `tilt30` and `tilt75` fit as they
-   are.
+   whether the sheets tear by themselves while they wait for the shock. On Hortense they
+   stayed quiet to the end: at most 0.10 `B0 d_e` reconnected, no islands. So `L = 1 d_i`
+   in all shocks. (With `L = 10.0` `tilt60` would need 1160 rows, y from -116 to 116,
+   because the sheets have to be 10 `L` apart.)
 3. **`shock_csheet_tilt60.toml`**: the shock of `phaseC_s3_c5_window_th30_ly40.toml` in
    `shock_piston` (same plasma, output, ions followed and 30/`Omega_ci`), with sheets of
    `L = 1 d_i` and `n_cs = n0`, 20 `L` apart, without guide field, and with
@@ -1501,15 +1502,15 @@ Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12
 - **Length.** In `tilt60` and `tilt75` ions run ahead of the shock along `B`, hence the
   200 `d_i` ([see above](#what-the-boundaries-do-to-tilted-sheets)); in `tilt60_clock90`
   from sheet to sheet. At `theta_Bn = 60` none do without sheets, hence the 96 `d_i` of
-  `tilt30`. Sheets let some through there too. In a test at `tilt = 30` with sheets 5
-  `d_i` apart (to 3/`Omega_ci`), 99% of the ions ahead of the front are within 37 `d_e` of
-  it, without sheets within 9. Test particles in the field of `tilt30`, whose sheets are
-  20 `d_i` apart, give 60 to 90 `d_e` after 30/`Omega_ci`, and one ion in a thousand
-  outruns the front for good. That fits in, with `x_max` 50 `d_i` ahead of a front at 1.34
-  `v_p`. In the test, however, the front runs at 1.6 `v_p` from 1/`Omega_ci` on, without
-  sheets at 1.3. If `tilt30` did so to the end, 15 `d_i` would be left: look at the front
-  (`shock`) after the first third of the run, and at the lines "stopped ions" in
-  `<name>.info`.
+  `tilt30`. Its front should move at 1.41 `v_p`, as in the long run without sheets
+  (`th60`); then `x_max` is 41 `d_i` ahead of it at the end. Sheets let some ions through
+  there too. In a test at `tilt = 30` with sheets 5 `d_i` apart (to 3/`Omega_ci`), 99% of
+  the ions ahead of the front are within 37 `d_e` of it, without sheets within 9. Test
+  particles in the field of `tilt30`, whose sheets are 20 `d_i` apart: one ion in a
+  thousand outruns the front for good, 99% of those ahead are within 10 to 22 `d_i` after
+  30/`Omega_ci`, and 0.4% or less get as far as `x_max`. In the test the front is where it
+  is without sheets up to 2/`Omega_ci`, and 10 `d_e` farther after 2.8/`Omega_ci`. The
+  lines "stopped ions" in `<name>.info` show how many ions reach `x_max`.
 - **`acceleration.py`** keeps all ions of a run in memory: about 20 GB for each of these.
 
 ```bash
