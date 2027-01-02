@@ -23,10 +23,11 @@ plane](#field-and-current-turned-about-the-normal-clock), up to sheets that carr
 current in the plane and cannot tear there; that needs a [region at
 `x_max`](#the-reload-region) that is loaded anew at every shift of the window. Such sheets
 kink instead: those of 1 `d_i` slowly enough for the long runs, those of 0.5 `d_i` not.
-[Ready](#runs-for-lumi-and-hortense-tilted-sheets), not run yet: sheets at 30, 60 and 75
-deg, at 60 deg also with `clock = 90`. With [load balancing](#load-balancing-and-sorting)
-each takes 4-5 h on one LUMI-G node or 35-45 h on one node of Hortense, instead of 9-10 h
-or 85-100 h.
+[Ready](#runs-for-lumi-and-hortense-tilted-sheets): shocks into sheets at 30, 60 and 75
+deg, at 60 deg also with `clock = 90`, and without sheets for comparison with that one. Of
+all these runs only the sheets at rest have finished so far. With [load
+balancing](#load-balancing-and-sorting) a shock into sheets takes 4-5 h on one LUMI-G node
+or 35-45 h on one node of Hortense, instead of 9-10 h or 85-100 h.
 
 The piston, the moving window, the `MATCH` layer, the refresh band, the compensation of
 stopped ions and the restart guard are those of `shock_piston`; its README describes them
@@ -151,7 +152,12 @@ With sheets, every slab brings a random number of Harris pairs. The lines "Harri
 `<name>.info` add them up (since the start, or since the last restart, which begins a new
 file), next to the lines "stopped ions" of `compensate_stopped_ions`; with a reload region
 the lines "reload region" count all that is taken out and loaded there. With them the
-particle number can be checked exactly: `shock_csheet.py shock` does it for tilted sheets.
+particle number can be checked exactly: `shock_csheet.py shock` does it for tilted sheets
+and for runs without sheets. Without a reload region a long 2D run comes out a few pairs
+short, `tilt60` about 5000 of 3.4e8: entity's injector works out the number of pairs in
+every new slab in single precision, and far along x that leaves out about 5 of 110,592.
+(The same arithmetic in a script gives the 675 pairs that `phaseC_s3_c5_window` was short
+of on LUMI.) `shock` says how many are due to that.
 
 ## Build, run, analyse
 
@@ -173,7 +179,7 @@ and run with `--kokkos-num-threads=N`. (On macOS, see also the end of
 | `csheet_equilibrium.toml` | test 1: 1D, 40 `d_i`, no piston, 12/`Omega_ci` |
 | `shock_csheet_window.toml` | test 2: 1D, moving window of 96 `d_i`, sheet at 40 `d_i`, 14.4/`Omega_ci` |
 | `shock_csheet_2d_window.toml` | test 3: 2D, window of 28 x 16 `d_i`, sheet at 15 `d_i`, 6.5/`Omega_ci` |
-| `csheet_equilibrium_tilt90.toml`, `csheet_equilibrium_tilt90_L10.toml`, `shock_csheet_tilt60.toml`, `shock_csheet_tilt60_bg05.toml`, `shock_csheet_tilt60_clock90.toml`, `shock_csheet_tilt30.toml`, `shock_csheet_tilt75.toml`, `gpu_test_tilted.toml` | [tilted sheets](#runs-for-lumi-and-hortense-tilted-sheets), for LUMI and Hortense |
+| `csheet_equilibrium_tilt90.toml`, `csheet_equilibrium_tilt90_L10.toml`, `shock_csheet_tilt60.toml`, `shock_csheet_tilt60_bg05.toml`, `shock_csheet_tilt60_clock90.toml`, `shock_csheet_none_th90.toml`, `shock_csheet_tilt30.toml`, `shock_csheet_tilt75.toml`, `gpu_test_tilted.toml` | [tilted sheets](#runs-for-lumi-and-hortense-tilted-sheets), for LUMI and Hortense |
 
 Controls without the sheet are the same inputs with `csheet_geometry = "none"` (and
 `Bphi = -90.0` in the shock runs, so that the field at the piston is the same). For the
@@ -210,7 +216,9 @@ On tilted sheets the commands work as follows:
   axes of each sheet, over both of them, which doubles the number of particles.
 - `shock` finds the front in every row of cells along x, against the density loaded there.
   It gives its speed and how uneven it is, averages over the plasma behind it, the sheets
-  ahead of it (as loaded, and as they came in at `x_max`) and the particle number.
+  ahead of it (as loaded, and as they came in at `x_max`) and the particle number. Runs
+  without sheets, those of `shock_piston` included, get the same report, but for the
+  sheets.
 - `tearing` follows each sheet along its own null line, by where its plasma was loaded, and
   gives the reconnected flux and the islands ahead of the front and behind it, and by the
   time since the front passed. There is no `--control` here: the sheets ahead of the front
@@ -697,10 +705,10 @@ particles by cell, which makes the steps faster:
   spatial_sorting_interval = 50   # steps (0, the default: never)
 ```
 
-Both are on in `shock_csheet_tilt30.toml`, `tilt60`, `tilt60_bg05`, `tilt60_clock90` and
-`tilt75`, and off in all other inputs. They work together with the moving window, the
-refresh band, the compensation of stopped ions, the [reload region](#the-reload-region),
-`setup.seed`, ions followed by number, and restarts.
+Both are on in `shock_csheet_tilt30.toml`, `tilt60`, `tilt60_bg05`, `tilt60_clock90`,
+`tilt75` and `none_th90`, and off in all other inputs. They work together with the moving
+window, the refresh band, the compensation of stopped ions, the [reload
+region](#the-reload-region), `setup.seed`, ions followed by number, and restarts.
 
 - **What it does.** Every `interval` steps each border between two ranks moves by up to 3
   cells towards the rank with more particles, unless the fullest and the emptiest differ
@@ -727,7 +735,10 @@ run that both versions can do. Without them:
   profiles that differ in front speed, compression and width, `tilt60` and `tilt75` always
   get through with up to 64 ranks, and `tilt30` with 32. With 40 ranks one of 40 `tilt30`
   runs stops, with 48 nine in ten, at 17/`Omega_ci` or later. With 96 ranks every run
-  stops, `tilt60` typically at 3/`Omega_ci`. With the corrections none does, up to 128.
+  stops, `tilt60` typically at 3/`Omega_ci`. With `B` out of the plane the front is faster
+  (the model takes 1.3 to 1.8 `v_p`). On 32 ranks `tilt60_clock90` and `none_th90` get
+  through with all of 360 profiles, on 64 eight of 40 and 22 of 30 stop, and with 48 ranks
+  `none_th90` already does in one case of six. With the corrections none does, up to 128.
 - `J` is 0 in an output that is written in a step with balancing. Here these never meet:
   outputs follow steps 1, 1965, 3929, ... and balancings multiples of 50.
 
@@ -1340,7 +1351,9 @@ python shock_csheet.py crossing shock_csheet_tilt60 --control phaseC_s3_c5_windo
   between the bins: about 1 if there is nothing but noise.
 - **`--control`** takes a run without sheets and treats it in the same way, with the
   points where sheets of the same tilt would meet its front. There everything should come
-  out flat.
+  out flat. Its box may be less high than that of the run with sheets. Its tables then
+  reach less far along the front: with `shock_csheet_none_th90.toml` 5 `d_i` from the
+  points, in `tilt60_clock90` 11.5.
 
 **Tests.**
 
@@ -1387,17 +1400,23 @@ python shock_csheet.py crossing shock_csheet_tilt60 --control phaseC_s3_c5_windo
 - The points move along the front at -0.69 `v_p` in test 5 and -1.30 in test 4; the front
   times `cot(tilt)` gives -0.72 and -1.42.
 
+- `tilt60_clock90` with `none_th90` as `--control`, both cut down to 24 `d_i`, 3 cells per
+  `d_e`, `ppc0 = 16` and 3/`Omega_ci`: without sheets everything is flat again (`n_i` 2.71
+  to 2.78 `n0`, `abs(B)` 2.62 to 2.68 `B0`, `T_i` 11.3 to 11.7 `T0`), with them `n_i` goes
+  from 2.4 to 3.9. `acceleration.py` takes the two runs as well.
+
 No ion of these short runs leaves the front twice or reaches 10 `E_p`, so those columns
 have only been tested on made-up data.
 
 ### Runs for LUMI and Hortense, tilted sheets
 
-Not run yet: the long ones have only been started locally, with `ppc0 = 2`. Fields and
-Harris pairs are as derived. The shocks ran for two shifts of the window with balancing
-and sorting on, on 8 ranks and on 32 or 64 (`tilt60_clock90`: for three, on 32): there the
-particle number is exact in the first, the middle and the last step. Nothing of this pgen
-has been tested on GPUs. Build it with `-D deposit=esirkepov -D shape_order=3`; the pgen
-does not check that. In this order:
+Of these only the sheets at rest (item 2) have run to the end so far, on Hortense. All
+others were started locally, with `ppc0 = 2`: fields and Harris pairs are as derived. The
+shocks ran for two shifts of the window with balancing and sorting on, on 8 ranks and on
+32 or 64 (`tilt60_clock90` and `none_th90`: for three, on 32), and the particle number is
+exact in the first, the middle and the last step. Nothing of this pgen has been tested on
+GPUs. Build it with `-D deposit=esirkepov -D shape_order=3`; the pgen does not check that.
+In this order:
 
 1. **`gpu_test_tilted.toml`**, on one GPU and on four: the shock at `tilt = 60` on a
    coarser grid (180 x 192 cells, 3 per `d_e`, `L = 0.5 d_i`, `ppc0 = 32`), up to
@@ -1419,15 +1438,17 @@ does not check that. In this order:
 5. **`shock_csheet_tilt60_clock90.toml`**: `tilt60` with [field and current turned by 90
    deg](#field-and-current-turned-about-the-normal-clock), so the same sheets without
    reconnection, and with a [reload region](#the-reload-region) of 8 `d_e` at `x_max`. The
-   shock is perpendicular, `theta_Bn = 90`. The one without sheets is
-   `phaseC_s3_c5_window.toml` of `shock_piston` (`B` along z as here, but 20/`Omega_ci`, 10
-   `d_i` high, without ions followed by number), not `th30_ly40`. For one of the same size, with ions followed by
-   number, take this input with `csheet_geometry = "none"`, `Btheta = 90.0`, `Bphi = 0.0`
-   and without `tilt` and `clock`. Sheets of 1 `d_i` last for the up to 30/`Omega_ci` that
-   they wait for the shock ([test 8](#tests-of-the-tilted-sheets)). Keep the window of
-   200 `d_i`, although no field line leads ahead of a perpendicular shock: [ions run ahead
-   of this one](#field-and-current-turned-about-the-normal-clock), by up to about 110 `d_i`
-   after 30/`Omega_ci`.
+   shock is perpendicular, `theta_Bn = 90`. Sheets of 1 `d_i` last for the up to
+   30/`Omega_ci` that they wait for the shock ([test 8](#tests-of-the-tilted-sheets)).
+   Keep the window of 200 `d_i`, although no field line leads ahead of a perpendicular
+   shock: [ions run ahead of this one](#field-and-current-turned-about-the-normal-clock).
+   After 30/`Omega_ci` the front is 80 `d_i` from the piston, and they are up to 83 `d_i`
+   ahead of it.
+6. **`shock_csheet_none_th90.toml`**: the same shock without sheets, to compare 5 with
+   (not with `th30_ly40`): `B` along z, 120 x 20 `d_i`, everything else as in 5. Without
+   sheets hardly an ion gets ahead of the front, so the 40 `d_i` that are left there at
+   the end are enough. (`phaseC_s3_c5_window.toml` of `shock_piston` is this shock too,
+   but for 20/`Omega_ci`, 10 `d_i` high and without ions followed by number.)
 
 ```bash
 /path/to/build/src/entity.xc -input gpu_test_tilted.toml
@@ -1453,22 +1474,22 @@ same. `check` does not know the Harris pairs and gives their number (about 240,0
 missing. Clearly fewer pairs left out would mean that ions were stopped but not counted.
 Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12 ms.
 
-| | `tilt60`, `tilt60_bg05`, `tilt60_clock90` | `tilt30` | `tilt75` | at rest, `L = 1 d_i` | at rest, `L = 2 d_i` |
-| --- | --- | --- | --- | --- | --- |
-| box [`d_i`] | 200 x 46 | 96 x 80 | 200 x 42 | 20 x 40 | 40 x 40 |
-| cells, 5 per `d_e` | 5000 x 1152 | 2400 x 2000 | 5000 x 1040 | 500 x 1000 | 1000 x 1008 |
-| `D` [`d_e`]; `theta_Bn` [deg] | 99.8; 30 (with `Bg`: 39, with `clock`: 90) | 100.0; 60 | 100.5; 15 | 100.0; – | 100.8; – |
-| sheets that the shock meets, at any `y` | 4-5 | 8 | 2-3 | – | – |
-| the same shock without sheets (`shock_piston`) | `th30_ly40` (with `clock`: `phaseC_s3_c5_window`) | `th60` | `th15` | – | – |
-| particles at the start; at the end | 4.1e8; 6.8e8 | 3.4e8; 8.1e8 | 3.7e8; 6.1e8 | 3.5e7 | 7.7e7 |
-| ions in the fullest rank at the end: 8 ranks; 32 ranks | 4.5e7; 1.2e7 | 5.4e7; 1.6e7 | 4.1e7; 1.1e7 | 1.8e7 (1 rank) | 3.9e7 (1 rank) |
-| LUMI, 8 GPUs | 4.6 h | 4.8 h | 4.1 h | 2.4 h on 1, 0.9 h on 4 | 4.9 h on 1, 1.5 h on 4 |
-| LUMI, GPU-hours billed | 18 | 19 | 16 | 1.2 to 1.7 | 2.5 to 3.0 |
-| Hortense, 1 node, 32 ranks x 4 threads | 38 h | 45 h | 35 h | 2.3 h | 5.0 h |
-| Hortense, 2 nodes, 64 ranks x 4 threads | 23 h (47 node-hours) | 27 h (53) | 21 h (42) | – | – |
-| the same without load balancing: LUMI; Hortense, 1 node | 9.8 h; 100 h | 9.3 h; 85 h | 8.9 h; 90 h | – | – |
-| output [GB] | 63 | 52 | 57 | 3.5 | 7 |
-| one checkpoint at the end [GB] | 37 | 44 | 33 | 1.9 | 4 |
+| | `tilt60`, `tilt60_bg05`, `tilt60_clock90` | `tilt30` | `tilt75` | `none_th90` | at rest, `L = 1 d_i` | at rest, `L = 2 d_i` |
+| --- | --- | --- | --- | --- | --- | --- |
+| box [`d_i`] | 200 x 46 | 96 x 80 | 200 x 42 | 120 x 20 | 20 x 40 | 40 x 40 |
+| cells, 5 per `d_e` | 5000 x 1152 | 2400 x 2000 | 5000 x 1040 | 3000 x 500 | 500 x 1000 | 1000 x 1008 |
+| `D` [`d_e`]; `theta_Bn` [deg] | 99.8; 30 (with `Bg`: 39, with `clock`: 90) | 100.0; 60 | 100.5; 15 | –; 90 | 100.0; – | 100.8; – |
+| sheets that the shock meets, at any `y` | 4-5 (with `clock`: 5-6) | 8 | 2-3 | – | – | – |
+| the same shock without sheets (`shock_piston`) | `th30_ly40` (with `clock`: `none_th90`, here) | `th60` | `th15` | – | – | – |
+| particles at the start; at the end | 4.1e8; 6.8e8 | 3.4e8; 8.1e8 | 3.7e8; 6.1e8 | 9.6e7; 2.0e8 | 3.5e7 | 7.7e7 |
+| ions in the fullest rank at the end: 8 ranks; 32 ranks | 4.5e7; 1.2e7 | 5.4e7; 1.6e7 | 4.1e7; 1.1e7 | 1.4e7; 3.7e6 | 1.8e7 (1 rank) | 3.9e7 (1 rank) |
+| LUMI, 8 GPUs | 4.6 h | 4.8 h | 4.1 h | 1.5 h | 2.4 h on 1, 0.9 h on 4 | 4.9 h on 1, 1.5 h on 4 |
+| LUMI, GPU-hours billed | 18 | 19 | 16 | 6 | 1.2 to 1.7 | 2.5 to 3.0 |
+| Hortense, 1 node, 32 ranks x 4 threads | 38 h | 45 h | 35 h | 11 h | 2.3 h | 5.0 h |
+| Hortense, 2 nodes, 64 ranks x 4 threads | 23 h (47 node-hours) | 27 h (53) | 21 h (42) | – | – | – |
+| the same without load balancing: LUMI; Hortense, 1 node | 9.8 h; 100 h | 9.3 h; 85 h | 8.9 h; 90 h | 2.1 h; 16.5 h | – | – |
+| output [GB] | 63 | 52 | 57 | 17 | 3.5 | 7 |
+| one checkpoint at the end [GB] | 37 | 44 | 33 | 11 | 1.9 | 4 |
 
 - **Where the numbers come from.** The runs without sheets of `shock_piston`, scaled with
   the cells and with the 10% of plasma that the sheets add (`2 n_cs L / D`), and a model
@@ -1483,10 +1504,12 @@ Three CPU threads take 20 minutes for the 9428 steps, a GPU 2 if a step takes 12
   cheapest and stays below the limit of 72 h; without load balancing none of the three
   shocks would. More ranks along x pay less and less, because ranks get no narrower than
   about 10 cells, and they need the [corrections in `src/`](#load-balancing-and-sorting),
-  which Hortense does not have: `tilt30` stops without them on 64 ranks.
+  which Hortense does not have: without them most runs of `tilt30` and `none_th90` stop on
+  64 ranks.
 - **`maxnpart`** in the inputs is for 8 ranks without load balancing. With it, 7e7 is
-  enough on 8 ranks. With 32 ranks use 2e7 (`tilt30`: 2.5e7), and with 64 half of that:
-  this takes 75 to 95 GB on a node, and the values scaled from 8 ranks (6e7) 220 GB.
+  enough on 8 ranks. With 32 ranks use 2e7 (`tilt30`: 2.5e7, `none_th90`: 7e6), and with
+  64 half of that: this takes 75 to 95 GB on a node (`none_th90`: 30), and the values
+  scaled from 8 ranks (6e7) 220 GB.
 - **On LUMI** load balancing and sorting have not been tested on a GPU. Run the GPU test a
   second time with the lines from [there](#load-balancing-and-sorting), and compare.
 - **Comparing the tilts.** Use the table of `tearing` with the time since the front
@@ -1520,4 +1543,6 @@ python shock_csheet.py shock shock_csheet_tilt60                  # 3. front, sh
 python shock_csheet.py tearing shock_csheet_tilt60                # islands ahead of the front and behind it
 python shock_csheet.py crossing shock_csheet_tilt60 --control phaseC_s3_c5_window_th30_ly40
 python ../shock_piston/acceleration.py shock_csheet_tilt60 phaseC_s3_c5_window_th30_ly40
+python shock_csheet.py crossing shock_csheet_tilt60_clock90 --control shock_csheet_none_th90   # 5. and 6.
+python ../shock_piston/acceleration.py shock_csheet_tilt60_clock90 shock_csheet_none_th90
 ```

@@ -1,15 +1,15 @@
 # shock_csheet_tilt60.toml with field and current of the sheets turned by 90 deg about their
 # normal (2D, moving window): B_z reverses, and the current runs along the sheets, in the
 # simulation plane, where they cannot tear. Between the sheets B points along +z or -z, so
-# theta_Bn = 90 deg; the same shock without sheets is phaseC_s3_c5_window.toml in
-# pgens/shock_piston. Plasma, piston, resolution, output and runtime are those of tilt60.
+# theta_Bn = 90 deg; the same shock without sheets is shock_csheet_none_th90.toml. Plasma,
+# piston, resolution, output and runtime are those of tilt60.
 # README.md has the geometry ("Field and current turned about the normal"), the reload region
 # at x_max that a current along x needs, the tests, the cost and the order of the runs.
 # Build with -D deposit=esirkepov -D shape_order=3.
 #
 # Two sheets of opposite polarity (L = 1 d_i, n_cs = n0), D = L_y sin(tilt) / 2 = 99.8 d_e =
 # 20 L apart along their normal. Along x one follows the other every 200 d_e: until the end,
-# 30 / Omega_ci, four to five pass the shock at every y.
+# 30 / Omega_ci, five to six pass the shock at every y (front at 1.59 v_p, as without sheets).
 #
 # Box 200 x 46 d_i. 5000 cells along x = 8 ranks x 625 cells; 4.1e8 particles at t = 0,
 # ~6.8e8 at the end.
@@ -63,7 +63,7 @@
     label    = "e-"
     mass     = 1.0
     charge   = -1.0
-    maxnpart = 1.6e8        # per MPI rank, of 8: 2.5e7 at t = 0, ~4.5e7 at the end (1.1e8 in the
+    maxnpart = 1.6e8        # per MPI rank, of 8: 2.5e7 at t = 0, ~4.5e7 at the end (7e7 in the
                             # first one without load balancing)
 
   [[particles.species]]

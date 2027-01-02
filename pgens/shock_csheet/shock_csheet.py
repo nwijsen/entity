@@ -27,7 +27,7 @@ shock        A run with the piston. Shock position and speed, compression on
              the x_max edge (from shock_piston's window_check.py).
              Tilted sheets: speed and shape of the front, the plasma behind it, the
              sheets ahead of it (as loaded, and those that came in at x_max) and
-             the particle number.
+             the particle number. The same for a run without sheets, except for the sheets.
 tearing      A 2D run. The flux function A_z along the null line of the sheet
              (O-points against X-points: the reconnected flux), its modes and
              their growth, and maps of density and current with field lines.
@@ -823,6 +823,13 @@ def check_number(run, sh, P):
     else:
         text = (f" (n0 / 2 per species in the box and the shifted cells, {at_start}, {int(came[:, 1].sum())} that came in at x_max, "
                 f"{int(left[:, 1].sum())} pairs left out for stopped ions).")
+    # entity's injector takes the size of a new slab, 3 columns, from its edges in single precision: far along x that
+    # leaves out a few pairs (in the reload region they are counted)
+    edge = np.float32(run.x1_0 + 3 * dx * np.arange(1, round((P[-1]["x"][0] - P[0]["x"][0]) / (3 * dx)) + 1))
+    rounded = per_cell * len(y) * (3 - (edge - (edge - np.float32(3 * dx))).astype(float) / dx).sum()
+    if off and not len(region) and 0.5 < off / max(abs(rounded), 1) < 1.5:
+        text += (f" About {abs(rounded):.0f} are due to rounding: entity's injector works out how many pairs each of the {len(edge)} "
+                 f"new slabs gets ({3 * per_cell * len(y):.0f}) in single precision.")
     # every rank rounds the number of background pairs that it loads
     fewer = loaded[0] - extra[0, 0] if loaded else 0
     return (f"Particle number: off by {off} in {len(extra)} snapshots" + where + text +
@@ -831,9 +838,10 @@ def check_number(run, sh, P):
 
 
 def shock_tilted(a, run, sh):
-    """`shock` for tilted sheets: the front, the plasma behind it and the sheets ahead of it."""
+    """`shock` for tilted sheets: the front, the plasma behind it and the sheets ahead of it.
+    For a run without sheets the same without the last."""
     P = load(a.outdir, a.bpls, "front")[2]
-    runs = [("with the sheets", run, P)]
+    runs = [("with the sheets" if sh.tilted else "without sheets", run, P)]
     if a.control:
         crun, csh, C = load(a.control, a.bpls, "front")
         if csh.on:
@@ -849,9 +857,10 @@ def shock_tilted(a, run, sh):
         R.append(dict(t=t, xs=np.where(np.isfinite(rows).mean(axis=1) > 0.5, np.nanmean(rows, axis=1), np.nan),
                       avg=mean, rms=np.nanstd(rows, axis=1), xp=np.array([p["xp"] for p in Q])))
     t = R[0]["t"]
-    lines = [f"# Shock and tilted current sheets: {os.path.basename(run.outdir)}", "",
-             f"Sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e = {sh.D / sh.L:.1f} L apart, L = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, "
-             f"Bg = {run.a('setup.Bg', 0.0):g} B0, ppc0 = {run.a('particles.ppc0'):g}, runtime {t[-1]:.1f}/Ω_ci.", "", *sh.turned(),
+    about = (f"Sheets tilted by {sh.tilt:g}°, D = {sh.D:.1f} d_e = {sh.D / sh.L:.1f} L apart, L = {sh.L / run.di:g} d_i, n_cs = {sh.n:g} n0, "
+             f"Bg = {run.a('setup.Bg', 0.0):g} B0" if sh.tilted else f"No sheets, θ_Bn = {run.a('setup.Btheta', 0.0):g}°")
+    lines = [f"# Shock {'and tilted' if sh.tilted else 'without'} current sheets: {os.path.basename(run.outdir)}", "",
+             f"{about}, ppc0 = {run.a('particles.ppc0'):g}, runtime {t[-1]:.1f}/Ω_ci.", "", *sh.turned(),
              f"Front: in every row of cells along x the last point where n_i (mean over {SMOOTH_DE:g} d_e) is {THRESHOLD:g} times the "
              f"density loaded there. Speed: line fit from t = {a.tform:g}/Ω_ci on, with the error from the scatter about it.", ""]
     rows = []
@@ -875,6 +884,10 @@ def shock_tilted(a, run, sh):
                     (("n", "n_i / n0"), ("B", "B / B0 (magnitude)"), ("T2", "T_i / T0"), ("T1", "T_e / T0"), ("V", "V_x,i / v_p"),
                      ("alike", "correlation of n_i (mean over 2 x 2 d_e) with itself L_y / 2 further on"))])
     lines += ["", f"(Averages over t ≥ {a.tform:g}/Ω_ci, {MARGIN_DE:g} d_e from the piston and the front, or a fifth of their distance if that is less.)", ""]
+
+    if not sh.tilted:
+        write(a.out, "shock", lines + [check_number(run, sh, P)])
+        return plot_shock_tilted(a, run, sh, runs, R, None)
 
     # the sheets ahead of the front, averaged over the snapshots: both together, or on their own if they differ
     groups, core = [("derived", None)], sh.n * sh.L * math.tanh(1.0 / sh.L)
@@ -931,14 +944,17 @@ def plot_shock_tilted(a, run, sh, runs, R, groups):
     ax[1, 0].plot(P[i]["front"] / di, y / di, ".", color=INK, ms=1.5)
     ax[1, 0].set(xlabel=r"$x\ [d_i]$", ylabel=r"$y\ [d_i]$", title=rf"$n_i/n_0$ and the front, $t\,\Omega_{{ci}}$ = {t[-1]:.1f}")
     ax[1, 0].grid(False)
-    u = np.linspace(-sh.D / 2, sh.D / 2, 400)
-    ax[1, 1].plot(u / di, np.tanh(u / sh.L), zorder=3, label="derived", **REF)
-    ax[1, 1].plot(u / di, sh.n_up(u), zorder=3, **REF)
-    for (name, q), colour in zip(groups[1:], (TIMES[1], TIMES[3])):
-        ax[1, 1].plot(q["x"] / di, q["By"] / sh.B, color=colour, label=f"{name}: $B$ and $n_i$")
-        ax[1, 1].plot(q["x"] / di, q["n2"], color=colour)
-    ax[1, 1].set(xlabel=r"distance from the sheet along its normal $[d_i]$", title=r"The sheets ahead of the front: $B/B_0$ along the sheet and $n_i/n_0$")
-    ax[1, 1].legend(loc="lower right")
+    if sh.tilted:
+        u = np.linspace(-sh.D / 2, sh.D / 2, 400)
+        ax[1, 1].plot(u / di, np.tanh(u / sh.L), zorder=3, label="derived", **REF)
+        ax[1, 1].plot(u / di, sh.n_up(u), zorder=3, **REF)
+        for (name, q), colour in zip(groups[1:], (TIMES[1], TIMES[3])):
+            ax[1, 1].plot(q["x"] / di, q["By"] / sh.B, color=colour, label=f"{name}: $B$ and $n_i$")
+            ax[1, 1].plot(q["x"] / di, q["n2"], color=colour)
+        ax[1, 1].set(xlabel=r"distance from the sheet along its normal $[d_i]$", title=r"The sheets ahead of the front: $B/B_0$ along the sheet and $n_i/n_0$")
+        ax[1, 1].legend(loc="lower right")
+    else:
+        ax[1, 1].set_axis_off()
     path = os.path.join(a.out, "shock.png")
     fig.savefig(path, dpi=120)
     print(f"wrote {path}")
@@ -946,11 +962,9 @@ def plot_shock_tilted(a, run, sh, runs, R, groups):
 
 def cmd_shock(a):
     run = Run(a.outdir, bpls=a.bpls, units="ion")
-    if Sheet(run).tilted:
+    if Sheet(run).tilted or not Sheet(run).on:
         return shock_tilted(a, run, Sheet(run))
     run, sh, P = load(a.outdir, a.bpls)
-    if not sh.on:
-        sys.exit("shock: the run has no current sheet (pass it as --control)")
     r = track(run, sh, P)
     ctl = None
     if a.control:
@@ -2193,7 +2207,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=("equilibrium", "shock", "tearing", "crossing"))
     p.add_argument("outdir", help="simulation output folder (holds fields/)")
-    p.add_argument("--control", default=None, help="output folder of the run without the sheet (tearing: without the piston; for tilted sheets: crossing only)")
+    p.add_argument("--control", default=None, help="output folder of the run without the sheet (tearing: without the piston; for tilted sheets: shock and crossing only)")
     p.add_argument("--out", default=None, help="where to write (default: the folder above OUTDIR)")
     p.add_argument("--tavg", type=float, default=1.0, help="equilibrium: averaging time [1/Omega_ci]")
     p.add_argument("--tform", type=float, default=2.0, help="shock, crossing: formed after this time [1/Omega_ci]")

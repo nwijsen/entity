@@ -1,0 +1,116 @@
+# The shock of shock_csheet_tilt60_clock90.toml without the sheets, to compare it with (2D,
+# moving window): the field that is between the sheets there, B along +z, everywhere, so
+# theta_Bn = 90 deg. Plasma, piston, resolution, output, ions followed, runtime, load balancing
+# and the reload region at x_max are the same; only the box is smaller.
+# README.md has the cost and the order of the runs.
+# Build with -D deposit=esirkepov -D shape_order=3.
+#
+# Box 120 x 20 d_i. With B out of the plane the front moves at about 1.59 v_p (shock_piston,
+# phaseC_s3_c5_window.toml): after 30 / Omega_ci it is 80 d_i from the piston, and 40 d_i are
+# left ahead of it. 3000 cells along x = 8 ranks x 375 cells; 9.6e7 particles at t = 0,
+# ~2.0e8 at the end.
+# Units: length in d_e, time in 1/omega_pe (c = 1).
+
+[simulation]
+  name    = "shock_csheet_none_th90"
+  engine  = "srpic"
+  runtime = 7500.0          # [1/omega_pe] = 30 / Omega_ci
+
+  [simulation.domain]
+    # split along x only: required with MATCH at x_max in 2D (the layer damps
+    # the y-mean of E_y over the whole y extent)
+    decomposition = [-1, 1]
+
+    # the ranks share the dense plasma behind the shock: every 50 steps the borders between
+    # them move by up to 3 cells (README.md, "Load balancing and sorting")
+    [simulation.domain.load_balance]
+      enable   = true
+      interval = 50
+
+[grid]
+  resolution = [3000, 500]                     # 5 cells per d_e
+  extent     = [[0.0, 600.0], [-50.0, 50.0]]   # [d_e] = 120 x 20 d_i (initial position)
+
+  [grid.metric]
+    metric = "minkowski"
+
+  [grid.boundaries]
+    fields    = [["CONDUCTOR", "MATCH"], ["PERIODIC"]]
+    particles = [["REFLECT", "REFLECT"], ["PERIODIC"]]
+
+    [grid.boundaries.match]
+      ds = 20.0               # [d_e] width of the matching layer at x_max
+
+[scales]
+  skindepth0 = 0.70710678   # d_e = 1 (ppc0 counts both species)
+  larmor0    = 10.0         # = (omega_pe / Omega_ce) d_e
+
+[algorithms]
+  current_filters = 2       # S3 needs only 2 passes (filter width ~0.33 d_e at 5 cells/d_e)
+
+  [algorithms.timestep]
+    CFL = 0.45              # dt = CFL * dx / sqrt(2) = 0.064 / omega_pe
+
+[particles]
+  ppc0 = 64.0               # both species together (32 per species)
+  spatial_sorting_interval = 50   # [steps] keeps the particles in the order of their cells: faster
+
+  [[particles.species]]
+    label    = "e-"
+    mass     = 1.0
+    charge   = -1.0
+    maxnpart = 3e7          # per MPI rank, of 8: 6e6 at t = 0, ~1.4e7 at the end (1.6e7 in the
+                            # first one without load balancing)
+
+  [[particles.species]]
+    label           = "i+"
+    mass            = 25.0
+    charge          = 1.0
+    maxnpart        = 3e7
+    n_payloads_real = 1       # time of an ion's last reflection off the piston (0: none)
+    tracking        = true    # numbers the ions: every output has the same ones
+
+[setup]
+  piston_velocity   = 0.09
+  piston_start      = 0.0
+  temperature       = 0.005
+  temperature_ratio = 1.0
+  Bmag              = 1.0
+  csheet_geometry   = "none"
+  Btheta            = 90.0   # [deg] with x
+  Bphi              = 0.0    # [deg] B along z, out of the plane
+  moving_window     = true
+  # [d_e] at every shift of the window the plasma this close to x_max is replaced by the
+  # undisturbed upstream: 1.2 times the way of light between two shifts
+  reload_width      = 8.0
+
+[output]
+  format   = "BPFile"
+  interval = 1964           # 0.5 / Omega_ci, in steps: a restarted run keeps the output times
+
+  [output.fields]
+    quantities   = ["N_1", "N_2", "B", "E", "J", "Vi_1", "Vi_2", "Tij_1", "Tij_2"]
+    downsampling = [1, 1]
+
+  [output.particles]
+    enable   = true
+    species  = [2]            # ions only
+    stride   = 50             # every 50th ion
+    interval = 982            # 0.25 / Omega_ci: acceleration.py follows the ions from output to output
+
+  [output.spectra]
+    enable           = true
+    e_min            = 1e-6
+    e_max            = 1e1
+    log_bins         = true
+    num_spatial_bins = [300, 1, 1]   # 2 d_e bins along x
+
+[diagnostics]
+  log_level = "WARNING"
+
+[checkpoint]
+  interval_time = 1000.0
+  keep          = 2
+
+[adios2]
+  max_shm_size = 2147483648   # with the default, checkpoints above 2 GiB per rank are damaged
