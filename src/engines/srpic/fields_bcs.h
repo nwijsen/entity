@@ -91,11 +91,11 @@ namespace ntt {
       for (dim_t d { 0 }; d < M::Dim; ++d) {
         if (d == static_cast<dim_t>(dim)) {
           box.emplace_back(xg_min, xg_max);
-          if (sign > 0) {
-            incl_ghosts.emplace_back(false, true);
-          } else {
-            incl_ghosts.emplace_back(true, false);
-          }
+          // where a border between two domains lies in the layer, also its ghost
+          // cells: they are not communicated again before the next update
+          const auto here = domain.mesh.extent(dim);
+          incl_ghosts.emplace_back(sign < 0 or here.first > xg_min,
+                                   sign > 0 or here.second < xg_max);
         } else {
           box.push_back(Range::All);
           incl_ghosts.emplace_back(true, true);
